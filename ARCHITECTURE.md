@@ -2050,7 +2050,271 @@ tests share a deterministic 3-phase boss without re-declaring it.
 
 ---
 
-## 14. What this foundation still does *not* decide
+## 14. Ecology Runtime
+
+`Gameplay/Ecology/` — deterministic, "world remembers" pressure system.
+The four counters the spec calls out (`kill_count`, `resource_mined`,
+`npc_killed`, `blocks_placed`) feed an authored ruleset that returns
+an <em>EcologyModifier</em>: percentage knobs other systems read when
+spawning monsters, generating ore, populating NPCs, or placing
+authored structures. There is **no AI, no learning, no recovery**;
+counters are monotonic and the resolver is integer math.
+
+Architecturally a sibling of `Combat / Weapon / World / Boss` —
+references only `Core` + `Data`. Cross-module producers cross the
+boundary via the `IEcologySource` interface (string `CategoryId` only),
+so Combat / World types never enter Ecology's compilation unit.
+
+### 14.1 Public API (façade)
+
+```
+EcologyRuntime
+├── ctor(EcologyProfile profile = null,         ← null → EcologyProfile.Default()
+│        EcologyResolver resolver = null,
+│        IEventBus       bus      = null)       ← null → silent (no events)
+│
+├── Profile   : EcologyProfile
+├── Resolver  : EcologyResolver
+├── Telemetry : EcologyTelemetry                ← O(1), live aggregate
+│
+├── Record(EcologyKind, string categoryId, long amount, long ts)
+│   - amount ≥ 0 (negative throws; zero is silent no-op)
+│   - publishes EcologyRecorded (if bus is wired)
+│
+├── Record(EcologyKind, IEcologySource src, long amount, long ts)
+│   - convenience overload; reads src.CategoryId
+│
+├── Evaluate(EcologyKind, string categoryId)      → EcologyModifier
+│   - per-id resolution ("same monster / same ore")
+│
+├── EvaluateGlobal(EcologyKind)                   → EcologyModifier
+│   - aggregate resolution ("many npc / many blocks")
+│
+└── Snapshot(long ts)                             → EcologySnapshot
+    - deep-copies the per-id maps; runtime is free to mutate after
+```
+
+### 14.2 Class diagram
+
+```
+Authored / immutable data
+─────────────────────────
+  enum EcologyKind
+    MonsterKilled, ResourceMined, NpcKilled, BlocksPlaced
+
+  readonly struct EcologyTelemetry              ← aggregate snapshot, 4 longs
+    { KillCount, ResourceMined, NpcKilled, BlocksPlaced }
+    Empty, IsEmpty, Total, Get(kind), Add(kind, amount)
+    static FromState(WorldEcologyState)         ← Data adapter (int → long)
+
+  readonly struct EcologyModifier               ← five integer percentages
+    { SpawnRatePercent, StrengthPercent, DensityPercent,
+      NpcAppearancePercent, StructureChancePercent }
+    Neutral  = (100,100,100,100,100)            ← baseline (no modulation)
+    Identity = (0,0,0,0,0)                      ← additive zero (for deltas)
+    Combine(in EcologyModifier)                 ← field-wise int add
+    ClampedToDefaultBounds()
+      Spawn ∈ [10,200]  Strength ∈ [50,300]
+      Density ∈ [10,200]  Npc ∈ [0,200]  Structure ∈ [0,300]
+
+  readonly struct EcologyRule                   ← one declarative tier
+    { Kind, Threshold (long), Effect (EcologyModifier delta) }
+
+  sealed class EcologyProfile                   ← rule catalogue
+    { Id, IReadOnlyList<EcologyRule> Rules,
+      IReadOnlyDictionary<EcologyKind, IReadOnlyList<EcologyRule>> RulesByKind }
+    Default()  ← canonical four-effect ruleset
+    rules are stored ascending by Threshold within each kind
+
+Read-only views
+───────────────
+  readonly struct EcologySnapshot
+    { Aggregate : EcologyTelemetry,
+      MonsterKills, ResourceMined, NpcKills, BlocksPlaced
+        : IReadOnlyDictionary<string, long>,    ← deep-copied at Snapshot()
+      TimestampTicks }
+    ByKind(kind), Get(kind, id)                 ← convenience reads
+
+Pure functions
+──────────────
+  sealed class EcologyResolver
+    Resolve(profile, kind, count) → EcologyModifier
+      • walk profile.RulesByKind[kind] ascending,
+        stop once count < threshold (sorted invariant),
+        fold each fired rule's Effect into the running modifier,
+        finally clamp to default bounds.
+
+Interfaces
+──────────
+  interface IEcologySource { string CategoryId }   ← producer contract
+                                                     (no sibling-type leak)
+
+Orchestrator
+────────────
+  sealed class EcologyRuntime
+    owns per-kind Dictionary<string, long> + hot aggregate longs
+    Record / Evaluate / EvaluateGlobal / Snapshot
+    publishes EcologyRecorded via injected IEventBus (optional)
+
+Events  (Gameplay.Ecology.Events; concrete IEvent in Core.Events)
+──────
+  EcologyRecorded
+    (Kind, CategoryId, Amount, RunningTotal, TimestampTicks)
+```
+
+### 14.3 Ecology flow
+
+```
+Producer                EcologyRuntime               EcologyResolver
+  │ Record(kind,
+  │        category,
+  │        amount,                 │                        │
+  │        ts)                     │                        │
+  ├────────────────────────────────▶                        │
+  │                                │ validate args          │
+  │                                │   - non-empty id       │
+  │                                │   - amount ≥ 0         │
+  │                                │   - amount == 0 → noop │
+  │                                │ mapFor(kind)[id] += a  │
+  │                                │ aggregate[kind]  += a  │
+  │                                │ publish EcologyRecorded│
+  │                                │   (if bus wired)       │
+  │ ◀───────────                   │                        │
+  │                                │                        │
+  │ Evaluate(kind, id)             │                        │
+  ├────────────────────────────────▶ count = perId[id]      │
+  │                                ├───────────────────────▶│ walk
+  │                                │                        │ RulesByKind[kind]
+  │                                │                        │ ascending,
+  │                                │                        │ stop at first
+  │                                │                        │ unmet threshold
+  │                                │                        │ fold all met rule
+  │                                │                        │ Effects into a
+  │                                │                        │ running modifier,
+  │                                │                        │ clamp to bounds
+  │ ◀─── EcologyModifier ──────────┤◀───────────────────────┤
+  │                                │                        │
+  │ EvaluateGlobal(kind)           │                        │
+  ├────────────────────────────────▶ count = aggregate[kind]│
+  │                                ├───────────────────────▶│ (same resolver path)
+  │ ◀─── EcologyModifier ──────────┤◀───────────────────────┤
+  │                                │                        │
+  │ Snapshot(ts)                   │                        │
+  ├────────────────────────────────▶ deep-copy 4 dictionaries│
+  │ ◀── EcologySnapshot ───────────┤                        │
+```
+
+**Per-id vs aggregate.** The spec's four effects split:
+
+| Spec effect                                            | API call                                          |
+| ------------------------------------------------------ | ------------------------------------------------- |
+| kill many *same* monster → fewer spawns / stronger     | `Evaluate(MonsterKilled, monsterId)`              |
+| mine many *same* ore → lower density                   | `Evaluate(ResourceMined, oreId)`                  |
+| kill many npc → lower npc appearance                   | `EvaluateGlobal(NpcKilled)`                       |
+| place many blocks → more structures                    | `EvaluateGlobal(BlocksPlaced)`                    |
+
+Per-id queries read the dictionary entry for `categoryId`. Aggregate
+queries read the runtime's hot per-kind total. Both feed the same
+resolver — only the *count* differs.
+
+**Default profile** (illustrative integer thresholds, additive across
+tiers, clamped at the end):
+
+```
+MonsterKilled (per-id):    10 → -10 spawn  +5 str
+                           50 → -20 spawn +10 str
+                          200 → -30 spawn +20 str
+ResourceMined (per-id):    50 → -10 density
+                          200 → -20 density
+                          500 → -30 density
+NpcKilled     (aggregate):  5 → -20 npc
+                           20 → -40 npc
+                           50 → -60 npc       (clamped to 0 floor)
+BlocksPlaced  (aggregate):100 → +10 structure
+                          500 → +25 structure
+                         2000 → +50 structure
+```
+
+### 14.4 Rules followed (per the task contract)
+
+| Rule                | How                                                                                                                |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Deterministic       | Integer math only. No `System.Random`. Resolver result is a pure function of `(profile, kind, count)`.             |
+| **No recovery**     | `Record(... amount < 0 ...)` throws. `EcologyTelemetry.Add(...)` rejects negative deltas. Counters are monotonic.  |
+| No AI               | Resolver is a static, authored ruleset; no learning, no online tuning, no model.                                   |
+| No save             | No reference to `Infrastructure.Save`. `WorldEcologyState` is read *only* through the `FromState(...)` adapter and the runtime never writes anything. |
+| No UI               | No reference to `Presentation`.                                                                                    |
+| **No player stats** | No reference to `PlayerState` / `WeaponState` / boss types. Inputs are world events keyed by category id only.     |
+| World remembers     | Per-id pressure accumulates across the runtime's lifetime; `Snapshot()` is a defensive copy, never a clear.        |
+| No sibling refs     | Ecology references only `Core` + `Data`. Combat / Weapon / World / Boss types are unreachable; producers cross via `IEcologySource.CategoryId` (string). |
+| Event-driven (opt.) | `EcologyRecorded` published on every successful Record when an `IEventBus` is wired in; otherwise the runtime is silent. |
+
+### 14.5 Tests
+
+`Tests/ChaosWorld.Gameplay.Ecology.Tests.asmdef` references the module
+under test plus `Core`, `Data`, and the Unity test runners — same
+allow-list policy the validator enforces for every `*.Tests` asmdef.
+The asmdef intentionally does **not** reference any sibling Gameplay
+module.
+
+- `EcologyTelemetryTests` — `Empty` is all-zero; ctor rejects negative
+  fields; `Get(kind)` routes to the correct field for each of the four
+  kinds and `Total` sums all of them; `Add(kind, amount)` grows the
+  right field and is *immutable* (original telemetry unchanged); zero
+  amount is a no-op; negative amount throws (the "no recovery" rule);
+  `FromState(WorldEcologyState)` preserves all four fields and widens
+  `int` → `long`; null state throws; field-wise equality and hashing.
+- `EcologyModifierTests` — `Neutral` is all-100; `Identity` is all-zero
+  and `Combine(Identity)` is a no-op; combine is field-wise integer
+  addition, associative and commutative; `ClampedToDefaultBounds`
+  applies the documented floors/ceilings (`Spawn∈[10,200]`,
+  `Strength∈[50,300]`, `Density∈[10,200]`, `Npc∈[0,200]`,
+  `Structure∈[0,300]`) and leaves in-range values alone.
+- `EcologyRuleTests` — ctor stores all three fields; negative
+  threshold throws; field-wise equality and hashing.
+- `EcologyProfileTests` — ctor requires non-empty Id and non-null
+  rules list; rules are defensively copied (mutating the caller's
+  list doesn't change the profile); `RulesByKind[k]` is sorted
+  ascending by threshold even when the input list is shuffled; every
+  kind has an entry (empty list, not null) even when no rules apply;
+  the canonical `EcologyProfile.Default()` authors rules for all four
+  kinds.
+- `EcologyResolverTests` — null profile / negative count throw;
+  count below the first authored threshold returns `Neutral`; crossing
+  one tier applies that tier's delta; crossing multiple tiers stacks
+  additively; runaway counts cap at the last authored tier (no
+  beyond-authoring extrapolation); ore / NPC / block rules each
+  influence only their relevant modifier fields; the spawn-rate floor
+  (`10`) holds even when a profile authors -200 deltas; cross-kind
+  isolation (asking about a kind with no rules returns Neutral); same
+  inputs are deterministic across resolver instances.
+- `EcologyRuntimeTests` — default ctor wires the canonical profile and
+  resolver and starts with `EcologyTelemetry.Empty`; `Record` rejects
+  null/empty category id and negative amount (no recovery); zero
+  amount is a silent no-op and emits nothing; records accumulate
+  per-id *and* per-kind aggregate; `Record(IEcologySource, ...)`
+  routes via `CategoryId`; without a bus the runtime stays silent;
+  with a bus, `EcologyRecorded` carries the kind, category, amount,
+  running per-id total, and timestamp; per-id `Evaluate` matches the
+  spec's "same-monster / same-ore" effects (60 wolf kills → 70%
+  spawn, 115% strength); aggregate `EvaluateGlobal` matches the
+  "many-npc / many-blocks" effects (6 NPC kills sum → 80% appearance);
+  `Snapshot` is a defensive deep copy (post-snapshot records don't
+  leak into the captured map), `TimestampTicks` is preserved, and
+  `Aggregate` matches live `Telemetry`; a long sequence of records
+  shows strictly monotonic growth ("world remembers"); replaying the
+  same sequence produces identical telemetry and modifier outputs
+  (determinism).
+
+A minimal `RecordingBus` (`TestSupport.cs`) is included for the same
+reason the Boss / Weapon / Combat test asmdefs ship one:
+`Infrastructure.Event` is a Bootstrap-only leaf and is unavailable to
+tests by policy. The same file ships a `TestSource` adapter for the
+`IEcologySource` overload tests.
+
+---
+
+## 15. What this foundation still does *not* decide
 
 Deliberately left open until requested:
 
