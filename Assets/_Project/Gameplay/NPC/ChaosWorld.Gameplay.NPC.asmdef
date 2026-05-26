@@ -1,0 +1,17 @@
+{
+    "name": "ChaosWorld.Gameplay.NPC",
+    "rootNamespace": "ChaosWorld.Gameplay.NPC",
+    "references": [
+        "ChaosWorld.Core",
+        "ChaosWorld.Gameplay"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

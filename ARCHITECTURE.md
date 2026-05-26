@@ -2314,7 +2314,191 @@ tests by policy. The same file ships a `TestSource` adapter for the
 
 ---
 
-## 15. What this foundation still does *not* decide
+## 15. NPC Runtime
+
+`Gameplay/NPC/` is the seventh and final gameplay sibling. It owns
+authored NPC archetypes, per-NPC mutable inventory + offer counters,
+and the *(visitor, NPC) → affinity* memory that drives trade prices,
+offer counts, and spawn chances. NPCs do not own combat, AI, HP,
+quests, dialogue, or save — those concerns live elsewhere, and the
+NPC asmdef references **only `ChaosWorld.Core` + `ChaosWorld.Gameplay`**
+(stricter than Boss / Ecology, which also pulled in `ChaosWorld.Data`).
+
+### Public API
+
+| Type / Member                                                  | Kind         | Purpose                                                                                                  |
+|----------------------------------------------------------------|--------------|----------------------------------------------------------------------------------------------------------|
+| `NpcAffinity` (struct)                                         | data         | `[-100, 100]` value with `Neutral`, `Clamped(int)`, and the three spec deltas.                            |
+| `NpcAffinity.AddTradeGain` / `AddAttackPenalty` / `AddKillPenalty` | method   | `+1` / `−10` / `−50`, all clamped to the legal range.                                                     |
+| `NpcAffinity.PriceMultiplierPercent`                           | property     | Spec formula `200 − affinity`, returned as an integer percentage.                                         |
+| `OfferKind` (enum)                                             | enum         | `Sell` (NPC sells, visitor buys) / `Buy` (NPC buys from visitor).                                         |
+| `NpcOffer` (struct)                                            | data         | Immutable offer entry: id, kind, item id, base price, max count.                                          |
+| `NpcInventory` (class)                                         | data         | Per-NPC mutable stock keyed by item id; non-negative counts; zero entries pruned.                         |
+| `NpcDefinition` (class)                                        | data         | Authored NPC archetype: id, name, offers, initial stock. Immutable.                                        |
+| `INpc`                                                         | interface    | Read-only view of a spawned NPC. `NpcId`, `Definition`, `IsActive`, `SpawnedAtTicks`, `RemainingOf(...)`.|
+| `INpcVisitor`                                                  | interface    | Minimal identity (`VisitorId`) — no wallet, no inventory, no stats.                                      |
+| `NpcInstance` (class)                                          | runtime      | Implements `INpc`; runtime owns the per-spawn mutators.                                                   |
+| `NpcSpawnRule` (struct)                                        | data         | `BaseSpawnChancePercent` + ecology penalty band (`KillsBeforePenalty`, `PenaltyPerKillPercent`).         |
+| `NpcProfile` (class)                                           | catalogue    | Definitions + spawn rules, indexed; ships a `Default()` factory.                                          |
+| `NpcResolver` (class)                                          | pure logic   | `PriceForVisitorBuys`, `PriceForVisitorSells`, `OfferCountFor`, `SpawnChancePercent`. No state, no I/O.   |
+| `NpcTrade` (struct)                                            | data         | Success / failure outcome of a single trade attempt — also the payload of `NpcTraded`.                    |
+| `TradeFailure` (enum)                                          | enum         | Categorical reason for trade failure (no exceptions for the normal failure paths).                       |
+| `NpcSnapshot` (struct)                                         | data         | Defensive deep-copied view: known + active NPCs, per-NPC stock + offer counters, per-visitor affinities. |
+| `NpcRuntime` (class)                                           | façade       | `Spawn` / `Despawn` / `Trade` / `RecordInteraction` / `EvaluateAffinity` / `Snapshot`.                    |
+| `Events.NpcSpawned`                                            | event        | Fired on every Spawn (fresh + respawn).                                                                   |
+| `Events.NpcDespawned`                                          | event        | Fired on every Despawn — including the implicit one inside the kill path.                                |
+| `Events.NpcTraded`                                             | event        | Fired on every successful `Trade`; carries the full `NpcTrade` record.                                   |
+| `Events.NpcAffinityChanged`                                    | event        | Fired when an interaction or trade produces an observable affinity delta. Suppressed if clamp = no-op.   |
+| `Events.NpcKilled`                                             | event        | Fired by `RecordInteraction(Kill)`. **Bootstrap subscribes and forwards to Ecology** (no direct edge).   |
+
+### Class diagram
+
+```
+                            +---------------+
+                            |  INpcVisitor  |
+                            |   VisitorId   |
+                            +-------+-------+
+                                    | (passed in by Bootstrap)
+                                    v
++-------------+      uses     +-----+-----+  Spawn/Despawn   +--------------+
+| NpcResolver |<--------------+  NpcRuntime  +--------------->|  NpcInstance |
++-------------+               +------+-------+                +------+-------+
+        ^                            |                                |
+        |                            | publishes                       | implements
+        | called by Runtime          v                                 v
+        |                  +-------------------+              +---------------+
+        |                  |   IEventBus       |              |     INpc      |
+        |                  | (optional, Core)  |              +---------------+
+        |                  +-------------------+
+        |
+        | inputs:                                              owns
+        +-- NpcAffinity ----------------+                       |
+        +-- NpcSpawnRule                |                       v
+        +-- NpcOffer                    |              +-----------------+
+                                        |              |  NpcInventory   |
++-----------------+    catalogues       |              +-----------------+
+|   NpcProfile    +---------------------+
++--------+--------+                                    +-----------------+
+         |                                             | NpcDefinition   |
+         +------------------------------------------>  | + Offers        |
+                                                       | + InitialStock  |
+                                                       +-----------------+
+
+Events published (optional, only when bus wired):
+  NpcSpawned, NpcDespawned, NpcTraded,
+  NpcAffinityChanged, NpcKilled
+```
+
+### Trade flow
+
+1. **Bootstrap calls** `NpcRuntime.Trade(npcId, visitor, offerId, qty, ts)`.
+2. **Runtime validates** (returns `NpcTrade.Failure(...)` on first hit; no state mutation, no events):
+   - `npcId` known? (else `NpcNotFound`)
+   - instance active? (else `NpcDespawned`)
+   - offer exists? (else `OfferNotFound`)
+   - `qty > 0`? (else `InvalidQuantity`)
+   - remaining offer counter ≥ qty? (else `InsufficientOffer`)
+   - for `Sell` offers, NPC has the item in stock? (else `InsufficientStock`)
+3. **Price computation** (pure, no events yet) — `NpcResolver`:
+   - `OfferKind.Sell` → `price = basePrice × (200 − affinity) / 100` (spec formula).
+   - `OfferKind.Buy`  → `price = basePrice × 100 / (200 − affinity)` (natural inverse).
+4. **Mutate** the instance: consume the offer counter; for `Sell` remove from inventory, for `Buy` add to inventory.
+5. **Affinity** `+= 1` on the (visitor, NPC) pair (clamped at the ceiling).
+6. **Publish** `NpcTraded(trade)`, then `NpcAffinityChanged(...)` if the clamp produced an observable delta.
+7. **Bootstrap** (subscribing to `NpcTraded`) handles the visitor-side
+   settlement: deduct/grant currency, add/remove the traded item from
+   the player's inventory. The NPC module never touches player state.
+
+### Kill flow
+
+`RecordInteraction(npcId, visitor, Kill, ts)` is the atomic "this NPC
+just died" path:
+
+1. Affinity `−= 50` (clamped); publish `NpcAffinityChanged` if observable.
+2. Publish `NpcKilled`.
+3. If the instance is still active, `inst.Despawn()` and publish
+   `NpcDespawned`.
+
+Order is fixed: `NpcAffinityChanged → NpcKilled → NpcDespawned`.
+Bootstrap subscribes to `NpcKilled` and forwards to
+`EcologyRuntime.Record(EcologyKind.NpcKilled, ...)` — this is how the
+spec's *"NPC killed → lower appearance"* world rule is honoured
+without the NPC module knowing about Ecology types.
+
+### Spawn lifecycle
+
+`Spawn(definition, ts)` is idempotent and handles refresh:
+
+- **First call for an id** — creates a fresh `NpcInstance`, seeds the
+  inventory from `definition.InitialStock`, and sets every offer's
+  remaining counter to its authored `MaxCount`.
+- **Subsequent call while active** — no-op, no events.
+- **Subsequent call while despawned** — reactivates: `Inventory` is
+  reseeded (fresh stock), all offer counters are refreshed back to
+  `MaxCount`. **Affinity is preserved** across the cycle (the world
+  remembers).
+- **Subsequent call with a different `NpcDefinition` instance for the
+  same id** — throws `InvalidOperationException`.
+
+This is the spec's *"offer refresh"* trade rule: refresh is implicit
+on each respawn, not a separate API call.
+
+### Rules followed
+
+- **No quest, no dialogue, no save, no UI, no AI, no combat ownership.**
+  Search the module for `quest`, `dialogue`, `Save`, `UI`,
+  `Random`, `Update(`, `MonoBehaviour`, `IDamageable`, etc. — none
+  appear in the production code or tests.
+- **Deterministic integer math throughout.** No `System.Random`, no
+  `float`, no time-based logic. Repeated calls with the same inputs
+  produce identical outputs (covered by the determinism test).
+- **No direct ecology dependency.** Ecology pressure is an `long`
+  parameter on `NpcResolver.SpawnChancePercent`; Bootstrap reads it
+  off `EcologyRuntime` and passes it in. `NpcKilled` events are
+  bus-routed the other way.
+- **Affinity asymmetry.** `+1` (trade) < `−10` (attack) < `−50`
+  (kill) — directly encoded as constants in `NpcAffinity` and
+  asserted by `NpcAffinityTests.Asymmetry_TradeGainLessThanAttackPenalty`.
+- **Spec price formula.** `priceMultiplier = (200 − affinity) / 100`
+  is encoded in `NpcAffinity.PriceMultiplierPercent` and exercised
+  with all three spec examples (`-100 → ×3.0`, `0 → ×2.0`, `100 → ×1.0`).
+- **No player stats.** `INpcVisitor` exposes only `VisitorId`. The
+  module cannot read currency, HP, or inventory off the visitor.
+
+### Tests
+
+`Gameplay/NPC/Tests/ChaosWorld.Gameplay.NPC.Tests.asmdef`. Test files:
+
+- `NpcAffinityTests` — construction, clamping, the three spec deltas,
+  asymmetry rule, price multiplier examples + linearity, equality.
+- `NpcInventoryTests` — defensive copy, prune-on-zero, add /
+  accumulate, remove / underflow, snapshot independence.
+- `NpcOfferTests` — argument validation, equality.
+- `NpcResolverTests` — spec price examples (both buy + sell directions),
+  monotonicity, offer-count linearity + clamping, spawn-chance
+  affinity factor + ecology penalty band + clamps, determinism.
+- `NpcDefinitionTests` — duplicate offer rejection, defensive offer copy,
+  `TryGetOffer`, initial-stock pruning + defensive copy, fresh-inventory
+  independence.
+- `NpcSpawnRuleTests` + `NpcProfileTests` — argument validation, duplicate
+  rejection, `TryGetDefinition` / `TryGetSpawnRule`, `Default()`.
+- `NpcRuntimeTests` — Spawn / Despawn idempotency, conflicting-definition
+  guard, respawn refresh + affinity preservation, Trade (sell + buy
+  paths, all failure categories, mutation isolation on failure),
+  affinity scaling (price tracks affinity swing), `RecordInteraction`
+  for each kind, kill-path event order, per-visitor + per-NPC scoping,
+  clamp-no-op event suppression, Snapshot determinism + defensive copy,
+  end-to-end determinism across two parallel runtimes.
+
+A minimal `RecordingBus` (`TestSupport.cs`) is included for the same
+reason the Boss / Weapon / Combat / Ecology test asmdefs ship one:
+`Infrastructure.Event` is a Bootstrap-only leaf and is unavailable to
+tests by policy. The same file ships a `TestVisitor` adapter and a
+`Fixtures.Merchant()` helper.
+
+---
+
+## 16. What this foundation still does *not* decide
 
 Deliberately left open until requested:
 

@@ -54,6 +54,7 @@ namespace ChaosWorld.Tools.Editor
         private const string AsmGameplayWeapon      = "ChaosWorld.Gameplay.Weapon";
         private const string AsmGameplayBoss        = "ChaosWorld.Gameplay.Boss";
         private const string AsmGameplayEcology     = "ChaosWorld.Gameplay.Ecology";
+        private const string AsmGameplayNPC         = "ChaosWorld.Gameplay.NPC";
         private const string AsmUI                  = "ChaosWorld.Presentation.UI";
         private const string AsmBootstrap           = "ChaosWorld.Bootstrap";
         private const string AsmToolsEditor         = "ChaosWorld.Tools.Editor";
@@ -66,7 +67,7 @@ namespace ChaosWorld.Tools.Editor
 
         private static readonly string[] GameplayFamily =
         {
-            AsmGameplay, AsmGameplayWorld, AsmGameplayCombat, AsmGameplayWeapon, AsmGameplayBoss, AsmGameplayEcology
+            AsmGameplay, AsmGameplayWorld, AsmGameplayCombat, AsmGameplayWeapon, AsmGameplayBoss, AsmGameplayEcology, AsmGameplayNPC
         };
 
         private static readonly string[] InfrastructureFamily =
@@ -81,7 +82,7 @@ namespace ChaosWorld.Tools.Editor
         private static readonly string[] BootstrapOnlyLeaves =
         {
             AsmSave, AsmEvent, AsmUI,
-            AsmGameplayWorld, AsmGameplayCombat, AsmGameplayWeapon, AsmGameplayBoss, AsmGameplayEcology
+            AsmGameplayWorld, AsmGameplayCombat, AsmGameplayWeapon, AsmGameplayBoss, AsmGameplayEcology, AsmGameplayNPC
         };
 
         // Assemblies allowed to reference the leaves above.
@@ -251,6 +252,7 @@ namespace ChaosWorld.Tools.Editor
                 (AsmGameplayWeapon,   Path.Combine("Gameplay", "Weapon")),
                 (AsmGameplayBoss,     Path.Combine("Gameplay", "Boss")),
                 (AsmGameplayEcology,  Path.Combine("Gameplay", "Ecology")),
+                (AsmGameplayNPC,      Path.Combine("Gameplay", "NPC")),
                 (AsmUI,               Path.Combine("Presentation", "UI")),
                 (AsmBootstrap,        "Bootstrap"),
                 (AsmToolsEditor,      Path.Combine("Tools", "Editor")),
@@ -502,7 +504,7 @@ namespace ChaosWorld.Tools.Editor
             Forbid(AsmContent, InfrastructureFamily, "edge:content->infrastructure");
 
             // Sibling gameplay subdomains must not see each other.
-            var subs = new[] { AsmGameplayWorld, AsmGameplayCombat, AsmGameplayWeapon, AsmGameplayBoss, AsmGameplayEcology };
+            var subs = new[] { AsmGameplayWorld, AsmGameplayCombat, AsmGameplayWeapon, AsmGameplayBoss, AsmGameplayEcology, AsmGameplayNPC };
             for (int i = 0; i < subs.Length; i++)
             {
                 var others = subs.Where((_, idx) => idx != i).ToArray();
