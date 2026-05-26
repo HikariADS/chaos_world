@@ -1,0 +1,16 @@
+{
+    "name": "ChaosWorld.Data",
+    "rootNamespace": "ChaosWorld.Data",
+    "references": [
+        "ChaosWorld.Core"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

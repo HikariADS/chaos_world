@@ -1,0 +1,17 @@
+{
+    "name": "ChaosWorld.Infrastructure.Save",
+    "rootNamespace": "ChaosWorld.Infrastructure.Save",
+    "references": [
+        "ChaosWorld.Core",
+        "ChaosWorld.Data"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

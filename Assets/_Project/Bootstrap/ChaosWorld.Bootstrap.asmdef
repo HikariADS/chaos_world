@@ -1,0 +1,24 @@
+{
+    "name": "ChaosWorld.Bootstrap",
+    "rootNamespace": "ChaosWorld.Bootstrap",
+    "references": [
+        "ChaosWorld.Core",
+        "ChaosWorld.Data",
+        "ChaosWorld.Infrastructure.Save",
+        "ChaosWorld.Content",
+        "ChaosWorld.Gameplay",
+        "ChaosWorld.Gameplay.World",
+        "ChaosWorld.Gameplay.Weapon",
+        "ChaosWorld.Gameplay.Boss",
+        "ChaosWorld.Presentation.UI"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

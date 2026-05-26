@@ -1,0 +1,19 @@
+{
+    "name": "ChaosWorld.Tools.Editor.Event",
+    "rootNamespace": "ChaosWorld.Tools.Editor.Event",
+    "references": [
+        "ChaosWorld.Core",
+        "ChaosWorld.Infrastructure.Event"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

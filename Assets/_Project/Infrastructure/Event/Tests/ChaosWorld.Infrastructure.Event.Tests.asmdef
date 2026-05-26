@@ -1,0 +1,23 @@
+{
+    "name": "ChaosWorld.Infrastructure.Event.Tests",
+    "rootNamespace": "ChaosWorld.Infrastructure.Event.Tests",
+    "references": [
+        "ChaosWorld.Core",
+        "ChaosWorld.Infrastructure.Event",
+        "UnityEngine.TestRunner",
+        "UnityEditor.TestRunner"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "nunit.framework.dll"
+    ],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "UNITY_INCLUDE_TESTS"
+    ],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

@@ -1,0 +1,24 @@
+{
+    "name": "ChaosWorld.Infrastructure.Save.Tests",
+    "rootNamespace": "ChaosWorld.Infrastructure.Save.Tests",
+    "references": [
+        "ChaosWorld.Core",
+        "ChaosWorld.Data",
+        "ChaosWorld.Infrastructure.Save",
+        "UnityEngine.TestRunner",
+        "UnityEditor.TestRunner"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "nunit.framework.dll"
+    ],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "UNITY_INCLUDE_TESTS"
+    ],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

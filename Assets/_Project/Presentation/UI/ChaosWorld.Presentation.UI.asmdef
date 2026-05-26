@@ -1,0 +1,17 @@
+{
+    "name": "ChaosWorld.Presentation.UI",
+    "rootNamespace": "ChaosWorld.Presentation.UI",
+    "references": [
+        "ChaosWorld.Core",
+        "ChaosWorld.Data"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

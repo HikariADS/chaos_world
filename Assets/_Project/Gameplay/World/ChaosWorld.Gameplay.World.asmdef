@@ -1,0 +1,18 @@
+{
+    "name": "ChaosWorld.Gameplay.World",
+    "rootNamespace": "ChaosWorld.Gameplay.World",
+    "references": [
+        "ChaosWorld.Core",
+        "ChaosWorld.Data",
+        "ChaosWorld.Gameplay"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
