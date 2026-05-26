@@ -127,8 +127,33 @@ Assets/
     │   │       ├── DamageSystemTests.cs
     │   │       ├── HitResolverTests.cs    (Targeting + HitResolver)
     │   │       └── CombatRuntimeTests.cs
-    │   ├── Weapon/
-    │   │   └── ChaosWorld.Gameplay.Weapon.asmdef
+    │   ├── Weapon/                        ← runtime weapon (tier/profile, no Combat coupling)
+    │   │   ├── ChaosWorld.Gameplay.Weapon.asmdef
+    │   │   ├── IWeapon.cs
+    │   │   ├── IWeaponUser.cs
+    │   │   ├── WeaponTier.cs               ← Mundane → Mythic (stat band)
+    │   │   ├── WeaponEvolutionProfile.cs   ← {Id, Modifier, Mechanics, Priority} — replaces the enum
+    │   │   ├── WeaponMechanics.cs          ← [Flags]: PiercesArmor / AoE / ExtendsParry / GrantsIframes / DashChain
+    │   │   ├── WeaponDefinition.cs         ← immutable: id, tier, base damage/range/cooldown
+    │   │   ├── WeaponTelemetry.cs          ← snapshot of 5 behavioral counters
+    │   │   ├── WeaponModifier.cs           ← stats-only: ForTier / Combine (integer percent math)
+    │   │   ├── WeaponContext.cs            ← resolved attack snapshot (façade → Bootstrap)
+    │   │   ├── WeaponLoadout.cs            ← per-user mutable state (CurrentEvolutionProfile + cooldown)
+    │   │   ├── WeaponResolver.cs           ← pure telemetry → profile (weighted normalization)
+    │   │   ├── WeaponRuntime.cs            ← façade: Equip/Unequip/Attack/EvaluateEvolution
+    │   │   ├── Events/                     ← weapon-internal IEvent structs
+    │   │   │   ├── WeaponEquipped.cs
+    │   │   │   ├── WeaponUnequipped.cs
+    │   │   │   ├── WeaponEvolved.cs
+    │   │   │   └── WeaponAttackPerformed.cs
+    │   │   └── Tests/
+    │   │       ├── ChaosWorld.Gameplay.Weapon.Tests.asmdef
+    │   │       ├── TestSupport.cs          ← RecordingBus + TestUser + TestWeapon
+    │   │       ├── WeaponResolverTests.cs
+    │   │       ├── WeaponModifierTests.cs
+    │   │       ├── WeaponRuntimeEquipTests.cs
+    │   │       ├── WeaponRuntimeAttackTests.cs
+    │   │       └── WeaponRuntimeEvolutionTests.cs
     │   └── Boss/
     │       └── ChaosWorld.Gameplay.Boss.asmdef
     ├── Infrastructure/                  ← cross-cutting services
@@ -1316,7 +1341,314 @@ Bootstrap-only leaf and is therefore unavailable to tests by policy.
 
 ---
 
-## 12. What this foundation still does *not* decide
+## 12. Weapon Runtime
+
+`Gameplay/Weapon/` — deterministic, no XP, no crafting, no upgrade
+materials. The weapon's *form* is a function of how the player has been
+playing: a snapshot read over the same five `TelemetryState` counters
+that already feed the runtime data model. There is no progression
+ladder — if the player's behavior mix changes, the weapon's evolution
+changes with it.
+
+Evolution is no longer an enum. The module resolves a
+`WeaponEvolutionProfile` (a named, immutable `{Id, Modifier, Mechanics,
+Priority}` bundle) by **weighted normalization** over all five
+counters — every counter contributes to every profile's score, not
+just the dominant one. `Priority` is the tie-break when scores match.
+
+Architecturally the module sits strictly **upstream** of Combat: it
+does **not** reference `Gameplay.Combat`. `WeaponRuntime.Attack`
+returns a `WeaponContext` describing the resolved swing (carries
+`ProfileId` + effective stats + mechanic flags); Bootstrap is
+responsible for translating that into a `Combat.AttackDefinition` and
+calling `CombatRuntime.BeginAttack`. The gameplay-sibling rule is
+preserved by construction.
+
+### 12.1 Public API (façade)
+
+```
+WeaponRuntime
+├── ctor(IEventBus bus, WeaponResolver resolver = null)
+├── Loadouts : IReadOnlyDictionary<string, WeaponLoadout>
+├── Resolver : WeaponResolver
+│
+├── Equip(IWeaponUser, IWeapon, long timestampTicks)
+│       → WeaponLoadout
+│   - replaces any existing loadout for the user
+│   - publishes WeaponUnequipped (old, if any) THEN WeaponEquipped (new)
+│   - new loadout starts on Resolver.DefaultProfile
+│
+├── Unequip(IWeaponUser, long timestampTicks) → bool
+│   - publishes WeaponUnequipped on success
+│
+├── GetLoadout(IWeaponUser) → WeaponLoadout | null
+│
+├── Attack(IWeaponUser, long timestampTicks) → WeaponContext?
+│   - null if not equipped OR still on cooldown
+│   - on success: advances cooldown, publishes WeaponAttackPerformed
+│   - mechanics on the context come entirely from the current profile
+│
+└── EvaluateEvolution(IWeaponUser, in WeaponTelemetry, long ts)
+        → WeaponEvolutionProfile
+    - re-evaluates the loadout's profile from the snapshot
+    - publishes WeaponEvolved ONLY on Id-level transitions
+    - returns Resolver.DefaultProfile if the user isn't equipped
+```
+
+### 12.2 Class diagram
+
+```
+Static data
+───────────
+  enum WeaponTier : byte  { Mundane … Mythic }            ← stat band
+  [Flags] WeaponMechanics { None / PiercesArmor / AoE /
+                            ExtendsParry / GrantsIframes / DashChain }
+
+  readonly struct WeaponDefinition
+    { Id, Tier, BaseDamage, BaseRange, BaseCooldownTicks }
+
+  readonly struct WeaponTelemetry
+    { DamageDealt, DamageTaken, MagicDealt, Parries, DashCount }
+    static FromState(TelemetryState) → WeaponTelemetry    ← Data adapter
+
+  readonly struct WeaponModifier               ← STATS ONLY (no mechanics)
+    { DamageFlat, DamagePercent, RangePercent, CooldownPercent }
+    static Identity
+    static ForTier(WeaponTier)                 ← stat band per tier
+    static Combine(in a, in b)                 ← flats add, percents multiply
+
+  sealed class WeaponEvolutionProfile          ← replaces the enum
+    { Id, Modifier, Mechanics, Priority }
+    Equals/GetHashCode by Id (Ordinal)         ← identity-by-Id
+
+  readonly struct WeaponContext                ← resolved attack snapshot
+    { UserId, WeaponId, Tier,
+      ProfileId,            ← which profile produced this snapshot
+      Modifier,             ← combined tier + profile stats (no mechanics)
+      Mechanics,            ← from the profile (tier contributes none)
+      EffectiveDamage, EffectiveRange, EffectiveCooldownTicks,
+      TimestampTicks }
+
+Per-user state
+──────────────
+  sealed class WeaponLoadout
+    { User, Weapon, CurrentEvolutionProfile,
+      LastAttackTicks, NextReadyTicks }
+    IsReady(t) = t >= NextReadyTicks
+    (mutators are `internal` — only WeaponRuntime advances state)
+
+Pure function + catalogue
+─────────────────────────
+  sealed class WeaponResolver
+    DefaultProfile : WeaponEvolutionProfile
+    Profiles       : IReadOnlyList<WeaponEvolutionProfile>
+    Resolve(in WeaponTelemetry) → WeaponEvolutionProfile
+
+  Built-in catalogue (default first, then ordered by Priority desc):
+    default    prio  0  mods Identity   mx None
+    berserker  prio 50  mods +2 130% _ _   mx PiercesArmor
+    bulwark    prio 40  mods  0  85% 90 110 mx ExtendsParry
+    arcane     prio 30  mods  0 110% 130 _ mx AoE
+    counter    prio 20  mods +1 115% _  90 mx ExtendsParry
+    cyclone    prio 10  mods  0  95% _  80 mx GrantsIframes|DashChain
+
+  Affinity table (per-profile weights against the 5 counters; rows
+  sum to 15 so the uniform-telemetry case is a pure Priority tie-break):
+                  DmgDlt DmgTkn MagDlt Parry DashCnt
+    berserker        10     1      2     1     1
+    bulwark           1    10      1     2     1
+    arcane            2     1     10     1     1
+    counter           1     2      1    10     1
+    cyclone           1     1      2     1    10
+
+Orchestrator
+────────────
+  sealed class WeaponRuntime
+    owns Dictionary<userId, WeaponLoadout>
+    Equip / Unequip / Attack / EvaluateEvolution
+    publishes IEvents via injected IEventBus
+
+Interfaces
+──────────
+  interface IWeapon      { WeaponDefinition Definition }
+  interface IWeaponUser  { string UserId }
+
+Events  (live in ChaosWorld.Gameplay.Weapon.Events,
+         since Core.Events.Domain is locked)
+──────
+  WeaponEquipped       (userId, weaponId, tier, ts)
+  WeaponUnequipped     (userId, weaponId, ts)
+  WeaponEvolved        (userId, weaponId,
+                        previousProfileId, currentProfileId, ts)
+  WeaponAttackPerformed(userId, weaponId, profileId,
+                        damage, range, cooldownTicks, mechanics, ts)
+```
+
+### 12.3 Resolver flow (weighted normalization)
+
+```
+Caller                       WeaponRuntime                Resolver
+  │ Equip(user, w, t0)            │                          │
+  │ ─────────────────────────────▶│ remove any old loadout   │
+  │                               │ publish WeaponUnequipped │ (if any)
+  │                               │ new WeaponLoadout {       │
+  │                               │   profile = DefaultProfile│
+  │                               │ }                         │
+  │                               │ publish WeaponEquipped   │
+  │ ◀──── WeaponLoadout           │                          │
+  │                               │                          │
+  │ EvaluateEvolution(user, tel, t)                          │
+  │ ─────────────────────────────▶│ Resolve(tel) ───────────▶│ weighted norm
+  │                               │                          │ → Profile
+  │                               │ ◀──── newProfile         │
+  │                               │ if newProfile.Id ==      │
+  │                               │    current.Id: silent    │
+  │                               │ else:                    │
+  │                               │   loadout.SetProfile     │
+  │                               │   publish WeaponEvolved  │
+  │ ◀──── newProfile              │                          │
+  │                               │                          │
+  │ Attack(user, t)               │                          │
+  │ ─────────────────────────────▶│ if !equipped → null      │
+  │                               │ if !IsReady(t) → null    │
+  │                               │ profile = loadout.       │
+  │                               │           CurrentProfile │
+  │                               │ tierMod = ForTier(def)   │
+  │                               │ statMod = Combine(       │
+  │                               │   tierMod, profile.Mod)  │
+  │                               │ mechanics = profile.Mech │
+  │                               │ effDmg = (base+flat)*d%  │
+  │                               │ effRng = base*r% / 100   │
+  │                               │ effCd  = base*cd% / 100  │
+  │                               │ loadout.RecordAttack(t)  │
+  │                               │ publish WeaponAttack-    │
+  │                               │         Performed        │
+  │ ◀──── WeaponContext           │                          │
+  │ (Bootstrap then builds a Combat.AttackDefinition from this and       │
+  │  invokes CombatRuntime.BeginAttack — outside this module's reach.)   │
+```
+
+`WeaponResolver.Resolve(in WeaponTelemetry)` decision rule, restated:
+
+```
+total = DamageDealt + DamageTaken + MagicDealt + Parries + DashCount
+if total == 0:                                   return DefaultProfile
+
+for each non-default profile p in catalogue:
+    score(p) = DamageDealt * w(p, DmgDlt)
+             + DamageTaken * w(p, DmgTkn)
+             + MagicDealt  * w(p, MagDlt)
+             + Parries     * w(p, Parry)
+             + DashCount   * w(p, DashCnt)
+
+winner = argmax_score, with ties broken by higher Priority,
+         and further ties broken by catalogue iteration order
+         (deterministic by construction).
+```
+
+Properties this preserves:
+
+- **All metrics contribute.** Every counter multiplies into every
+  profile's score; no profile is "deaf" to any metric.
+- **Zero-total short-circuit.** If the player hasn't done anything,
+  the catalogue's `default` profile is returned — `Modifier =
+  Identity`, `Mechanics = None`, `Priority = 0`.
+- **Deterministic.** Integer math only. The catalogue is fixed and
+  shared per-resolver-instance, so `Resolve` of the same input is
+  reference-stable across calls.
+- **Priority is the only tie-break.** Equal scores resolve via
+  `Priority` (higher wins). Equal scores *and* equal priorities fall
+  back to catalogue order — but that combination is unreachable in
+  the built-in catalogue because every non-default profile has a
+  distinct `Priority`.
+
+### 12.4 Rules followed (per the task contract)
+
+| Rule                        | How                                                                                              |
+| --------------------------- | ------------------------------------------------------------------------------------------------ |
+| No XP                       | The resolver reads the current snapshot; no accumulation, no level, no thresholds.               |
+| No crafting                 | `WeaponDefinition` is immutable authored data; the module exposes no mutation API on definitions. |
+| No upgrade materials        | There are no items, no resources, no inventory in this module.                                   |
+| Behavior-driven evolution   | Only the five `TelemetryState` counters feed `WeaponResolver`. Nothing else.                     |
+| Tier modifies stats         | `WeaponModifier.ForTier` is stat-only — the struct itself has no `Mechanics` field anymore.      |
+| Evolution modifies mechanics| `WeaponEvolutionProfile.Mechanics` is the **only** source of mechanic flags at attack time.       |
+| All metrics contribute      | Resolver scores every profile against every counter (weighted dot product, not winner-take-all). |
+| Zero-total → default        | Special-cased before the score loop; returns `Resolver.DefaultProfile`.                          |
+| Deterministic               | Integer math throughout. No `System.Random`. Percent multipliers truncate-divide by 100.         |
+| No save                     | No reference to `Infrastructure.Save`; no DTOs, no serialization, no versioning.                 |
+| No UI                       | No reference to `Presentation`; no rendering concerns.                                            |
+| No boss                     | No reference to `Gameplay.Boss`; no boss-specific code path.                                      |
+| No Combat coupling          | No reference to `Gameplay.Combat`. The handoff to Combat is a `WeaponContext` return value.       |
+| All actions emit events     | Equip / Unequip / Evolve / Attack all publish typed `IEvent` structs.                            |
+
+### 12.5 Tests
+
+`Tests/ChaosWorld.Gameplay.Weapon.Tests.asmdef` references the module
+under test plus `Core`, `Data`, and the Unity test runners — same
+allow-list policy the validator enforces for every `*.Tests` asmdef.
+
+- `WeaponResolverTests` — zero-total returns `DefaultProfile` (the
+  same instance, with `Modifier = Identity`, `Mechanics = None`,
+  `Priority = 0`); each of the five dominant-counter cases maps to
+  its expected profile Id (`berserker` / `bulwark` / `arcane` /
+  `counter` / `cyclone`); secondary counters move the result on
+  weighted dot product (e.g. `damageDealt=2, dashCount=3` → `cyclone`,
+  not `berserker`); ties resolve by `Priority` (`berserker` over
+  `bulwark`, `bulwark` over `arcane`); uniform telemetry `(1,1,1,1,1)`
+  is a 5-way score tie → highest-priority `berserker` wins; any
+  non-zero counter beats the zero-total short-circuit; same input →
+  same profile **instance** within a resolver; fresh resolver
+  instances agree on Id; the catalogue includes `DefaultProfile`.
+- `WeaponModifierTests` — `Identity` is stat-neutral
+  `(0, 100, 100, 100)`; constructor rejects negative percents; tier
+  table is strictly monotonic in damage (rising) and cooldown
+  (falling); `Combine(a, b)` adds flats and multiplies percents
+  (`a*b/100`); `Identity` is a two-sided identity for `Combine`;
+  integer truncation `105 * 105 / 100 = 110` is locked in.
+  *(No `Mechanics` assertions, no `ForEvolution(...)` — both removed
+  with the enum.)*
+- `WeaponRuntimeEquipTests` — null bus / null args / empty user id
+  throw; first `Equip` puts the loadout on `Resolver.DefaultProfile`
+  (same instance) and publishes only `WeaponEquipped`; re-equipping
+  publishes `WeaponUnequipped` (old) **then** `WeaponEquipped` (new),
+  and the new loadout also starts on `DefaultProfile`; `Unequip` on
+  an empty registry is a silent false; `Unequip` on an equipped user
+  removes the loadout and publishes the event; `GetLoadout` returns
+  `null` for an unequipped user.
+- `WeaponRuntimeAttackTests` — `Attack` returns `null` when not
+  equipped or still on cooldown (no event in either case); Mundane +
+  `default` produces base values verbatim (`ProfileId == "default"`,
+  `Mechanics == None`); Legendary + `default` applies
+  `(+2 flat, ×150% dmg, ×120% rng, ×85% cd)` to a `(10/100/60)`
+  weapon, yielding exactly `(18/120/51)` and **no** mechanics
+  (default profile carries none); driving telemetry into `cyclone`
+  carries `GrantsIframes | DashChain` to both the returned context
+  and the published `WeaponAttackPerformed`, with `ProfileId ==
+  "cyclone"`; driving telemetry into `berserker` on a Mundane weapon
+  stacks the profile's own modifier (`+2/130/100/100`) directly on
+  the base, yielding `(15/100/60)` with `Mechanics ==
+  PiercesArmor`; cooldown becomes `LastAttackTicks +
+  effectiveCooldown` and gates the next swing; zero base values stay
+  zero through the math; identical inputs produce identical contexts.
+- `WeaponRuntimeEvolutionTests` — evaluating on an unequipped user
+  returns `Resolver.DefaultProfile` (same instance) and publishes
+  nothing; the first transition publishes
+  `WeaponEvolved(previousProfileId = "default",
+  currentProfileId = …)` and writes the new profile onto the
+  loadout (same reference); re-evaluating with telemetry that
+  resolves to the same profile Id is a silent no-op; telemetry going
+  back to all-zero re-publishes a transition into `default`; the
+  `TelemetryState → WeaponTelemetry` adapter preserves field meaning
+  end-to-end (`magicDealt = 77` → `"arcane"`).
+
+The test asmdef ships a minimal `RecordingBus` (`TestSupport.cs`) for
+the same reason every other gameplay test asmdef does:
+`Infrastructure.Event` is a Bootstrap-only leaf and is therefore
+unavailable to tests by policy.
+
+---
+
+## 13. What this foundation still does *not* decide
 
 Deliberately left open until requested:
 
