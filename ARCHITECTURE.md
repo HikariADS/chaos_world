@@ -154,8 +154,29 @@ Assets/
     │   │       ├── WeaponRuntimeEquipTests.cs
     │   │       ├── WeaponRuntimeAttackTests.cs
     │   │       └── WeaponRuntimeEvolutionTests.cs
-    │   └── Boss/
-    │       └── ChaosWorld.Gameplay.Boss.asmdef
+    │   └── Boss/                          ← runtime boss (phases, behaviors, memory-driven final boss)
+    │       ├── ChaosWorld.Gameplay.Boss.asmdef
+    │       ├── IBoss.cs
+    │       ├── IBossTarget.cs
+    │       ├── BossDefinition.cs           ← immutable: id, baseMaxHealth, phases, behaviors
+    │       ├── BossPhase.cs                ← {Id, HealthThresholdPercent, DamageMult%, CooldownMult%, BehaviorId}
+    │       ├── BossBehavior.cs             ← static patterns + base damage / range / cooldown
+    │       ├── BossMemory.cs               ← snapshot of 5 behavioral counters (FromState adapter)
+    │       ├── BossReward.cs               ← {BossId, WeaponProfileId, Score, Ts}
+    │       ├── BossSnapshot.cs             ← read-only encounter view
+    │       ├── BossEncounter.cs            ← per-target mutable state (phase index + behavior)
+    │       ├── BossResolver.cs             ← pure: GenerateFinalBoss / ResolveReward / ResolveWeaponProfileId
+    │       ├── BossRuntime.cs              ← façade: Start / Advance / Complete / GenerateFinalBoss
+    │       ├── Events/                     ← boss-internal IEvent structs
+    │       │   ├── BossEncounterStarted.cs
+    │       │   ├── BossPhaseAdvanced.cs
+    │       │   └── BossEncounterCompleted.cs
+    │       └── Tests/
+    │           ├── ChaosWorld.Gameplay.Boss.Tests.asmdef
+    │           ├── TestSupport.cs          ← RecordingBus + TestTarget + TestBoss + Defs
+    │           ├── BossDefinitionTests.cs
+    │           ├── BossResolverTests.cs
+    │           └── BossRuntimeTests.cs
     ├── Infrastructure/                  ← cross-cutting services
     │   ├── Save/                        ← serialization only
     │   │   ├── ChaosWorld.Infrastructure.Save.asmdef
@@ -1648,7 +1669,388 @@ unavailable to tests by policy.
 
 ---
 
-## 13. What this foundation still does *not* decide
+## 13. Boss Runtime
+
+`Gameplay/Boss/` — deterministic, telemetry-driven, event-driven boss
+state machine. No AI learning, no ML, no save coupling, no UI.
+Previous-run memory (the same five counters the Weapon module reads)
+is **normalized** into a `BossAdaptation` profile and used to select
+an *echo* boss out of a fixed in-resolver catalogue. The resolver
+**never** derives health / damage / cooldown from telemetry — every
+behavior's numeric fields are authored constants.
+
+Architecturally the module is a sibling of Combat, Weapon, and World
+and reaches none of them — Boss references only `ChaosWorld.Core` and
+`ChaosWorld.Data`. Hand-offs cross the sibling boundary as **strings**:
+`BossReward.WeaponProfileId` is a string that Bootstrap maps onto a
+`WeaponEvolutionProfile` in `Gameplay.Weapon` (the type itself is
+unreachable from here). Damage and HP live in Combat; Boss tracks
+**phase state only** and is advanced explicitly by the caller.
+
+### 13.1 Public API (façade)
+
+```
+BossRuntime
+├── ctor(IEventBus bus, BossResolver resolver = null)
+├── Active   : IReadOnlyDictionary<string, BossEncounter>
+├── Resolver : BossResolver
+│
+├── GetEncounter(IBossTarget) → BossEncounter | null
+│
+├── StartEncounter(IBoss, IBossTarget, in BossMemory, long ts)
+│       → BossEncounter
+│   - replaces any existing encounter for the same target (hard reset,
+│     no completion event)
+│   - publishes BossEncounterStarted
+│
+├── AdvancePhase(IBossTarget, long ts) → bool
+│   - false if no encounter / completed / already on the final phase
+│   - publishes BossPhaseAdvanced on success only
+│
+├── Complete(IBossTarget, long ts) → BossReward?
+│   - removes the encounter and returns a deterministic reward from
+│     the BossMemory snapshot taken at StartEncounter
+│   - publishes BossEncounterCompleted (module-local) AND BossDefeated
+│     (Core-level cross-cutting), in that order
+│
+└── GenerateEchoBoss(string id, in BossMemory) → BossEcho
+    - pure forwarder to BossResolver.GenerateEchoBoss
+    - returns { Behavior, Adaptation, WeaponProfileId } — no scaling,
+      no BossDefinition assembly (behavior is a static catalogue pick)
+```
+
+### 13.2 Class diagram
+
+```
+Static data
+───────────
+  sealed class BossPhase
+    { Id, HealthThresholdPercent, DamageMultiplierPercent,
+      CooldownMultiplierPercent, BehaviorId }
+    Equals/GetHashCode by Id
+
+  sealed class BossBehavior              ← static patterns + base stats
+    { Id, IReadOnlyList<string> Patterns,
+      BaseDamage, BaseRange, BaseCooldownTicks }
+    Equals/GetHashCode by Id
+
+  sealed class BossDefinition            ← immutable authored boss
+    { Id, DisplayName, BaseMaxHealth,
+      IReadOnlyList<BossPhase> Phases,           ← strictly descending
+      IReadOnlyDictionary<string, BossBehavior> Behaviors }
+    GetBehavior(id) → BossBehavior      ← throws on miss
+
+  readonly struct BossMemory             ← 5 longs, prior-run snapshot
+    { DamageDealt, DamageTaken, MagicDealt, Parries, DashCount }
+    static FromState(TelemetryState) → BossMemory   ← Data adapter
+    IsEmpty / Total
+    Normalize() → BossAdaptation        ← Largest-Remainder Method
+
+  readonly struct BossAdaptation         ← normalized behavior profile
+    { Aggression, Defense, Magic, Counter, Mobility }   ← 5 ints
+    static Neutral                      ← all zeros
+    Total = sum (0 or exactly 100)
+    IsNeutral / IsNormalized
+    ctor enforces sum ∈ {0, 100} and non-negative fields
+
+  readonly struct BossReward             ← Complete() return value
+    { BossId, WeaponProfileId (string), Score, TimestampTicks }
+
+  readonly struct BossEcho               ← GenerateEchoBoss() output
+    { Behavior        : BossBehavior            ← from static catalogue
+      Adaptation      : BossAdaptation          ← normalized memory
+      WeaponProfileId : string }                ← weighted resolution
+
+  readonly struct BossSnapshot           ← read-only encounter view
+    { BossId, TargetId, CurrentPhaseIndex, TotalPhases,
+      CurrentPhaseId, CurrentBehaviorId,
+      EffectiveDamage, EffectiveCooldownTicks,
+      StartedAtTicks, TimestampTicks, IsCompleted }
+
+Per-target runtime state
+────────────────────────
+  sealed class BossEncounter
+    { Boss, Target, Memory,
+      CurrentPhaseIndex, CurrentBehavior,
+      StartedAtTicks, LastUpdatedAtTicks, IsCompleted }
+    CurrentPhase                ← derived from definition + index
+    IsFinalPhase                ← derived
+    EffectiveDamage             ← BaseDamage × phase.DmgMult% / 100
+    EffectiveCooldownTicks      ← BaseCD     × phase.CdMult%  / 100
+    Snapshot(ts) → BossSnapshot
+    Advance(ts), MarkComplete(ts)        ← internal mutators
+
+Pure functions
+──────────────
+  sealed class BossResolver
+    GenerateEchoBoss(id, in BossMemory) → BossEcho
+      ├── memory.Normalize() → BossAdaptation
+      ├── SelectEchoBehavior(adaptation) → BossBehavior
+      │      (one of five static catalogue entries; Neutral → echo.neutral)
+      └── ResolveWeaponProfileId(memory) → string
+
+    ResolveWeaponProfileId(in BossMemory) → string
+      weighted dot-product over 5 counters × 5 profile affinities
+      ties broken by catalogue order
+
+    ResolveReward(bossId, in BossMemory, ts) → BossReward
+      score = clamp(1000 + 10·bonus − penalty, 0, int.MaxValue)
+      profileId = ResolveWeaponProfileId(memory)   ← weighted, not argmax
+
+  Profile-Id constants (string contract across the sibling boundary):
+    "default" "berserker" "bulwark" "arcane" "counter" "cyclone"
+
+  Echo behavior catalogue (private static, fixed constants — telemetry
+  does NOT scale these; selection only):
+    echo.aggression  dmg=60 range=120 cd=50    ← Aggression axis dominant
+    echo.defense     dmg=40 range= 80 cd=80    ← Defense
+    echo.magic       dmg=50 range=200 cd=70    ← Magic
+    echo.counter     dmg=45 range= 90 cd=60    ← Counter
+    echo.mobility    dmg=35 range=100 cd=40    ← Mobility
+    echo.neutral     dmg=50 range=100 cd=60    ← BossAdaptation.Neutral
+
+Orchestrator
+────────────
+  sealed class BossRuntime
+    owns Dictionary<targetId, BossEncounter>
+    StartEncounter / AdvancePhase / Complete / GenerateEchoBoss
+    publishes IEvents via injected IEventBus
+
+Interfaces
+──────────
+  interface IBoss       { BossDefinition Definition }
+  interface IBossTarget { string TargetId }
+
+Events  (Gameplay.Boss.Events for module-local;
+         Core.Events.Domain.BossDefeated for cross-cutting)
+──────
+  BossEncounterStarted   (bossId, targetId, totalPhases,
+                          openingPhaseId, openingBehaviorId, ts)
+  BossPhaseAdvanced      (bossId, targetId,
+                          previousPhaseIndex/Id,
+                          currentPhaseIndex/Id, currentBehaviorId, ts)
+  BossEncounterCompleted (bossId, targetId, weaponProfileId,
+                          score, durationTicks, ts)
+  Core.Events.Domain.BossDefeated  (bossId, duration,
+                                    damageTaken, deathCount)
+```
+
+### 13.3 Boss generation flow
+
+```
+Caller                       BossRuntime                  BossResolver
+  │ StartEncounter(boss, target,                        │
+  │                in memory, t0)  │                    │
+  │ ──────────────────────────────▶│ replace any prior  │
+  │                                │ active encounter   │
+  │                                │ build BossEncounter│
+  │                                │   phase[0] active  │
+  │                                │ publish Started    │
+  │ ◀──── BossEncounter            │                    │
+  │                                │                    │
+  │ (Bootstrap watches Combat damage events on the boss     │
+  │  and, when boss HP crosses phase[i+1].HealthThresholdPct,│
+  │  invokes AdvancePhase. Boss never reads HP itself.)     │
+  │                                │                    │
+  │ AdvancePhase(target, t)        │                    │
+  │ ──────────────────────────────▶│ if no encounter,   │
+  │                                │   completed, or    │
+  │                                │   already final →  │
+  │                                │   return false     │
+  │                                │ phaseIndex++       │
+  │                                │ rebind behavior    │
+  │                                │ publish Advanced   │
+  │ ◀──── true / false             │                    │
+  │                                │                    │
+  │ Complete(target, t)            │                    │
+  │ ──────────────────────────────▶│ MarkComplete       │
+  │                                │ ResolveReward ────▶│ score(memory)
+  │                                │                    │ weighted profileId
+  │                                │ ◀──── BossReward   │
+  │                                │ publish Completed  │
+  │                                │ publish Defeated   │
+  │ ◀──── BossReward               │ remove encounter   │
+  │                                │                    │
+  │ GenerateEchoBoss(id, memory)   │                    │
+  │ ──────────────────────────────▶│ delegate ─────────▶│ memory.Normalize()
+  │                                │                    │ pick static behavior
+  │                                │                    │ weighted profileId
+  │                                │                    │ → BossEcho
+  │ ◀──── BossEcho                 │                    │
+```
+
+`BossMemory.Normalize()` — Largest-Remainder Method (LRM), integer
+only, deterministic across instances and platforms:
+
+```
+if Total == 0          → return BossAdaptation.Neutral
+
+floor[i]  = counter[i] * 100 / Total        for each of the 5 axes
+remain[i] = counter[i] * 100 − floor[i] * Total
+handed    = Σ floor[i]                      ← 96..100
+residual  = 100 − handed
+
+while residual > 0:
+    award 1 point to argmax(remain)         ← ties: field order
+                                              (Aggression > Defense
+                                               > Magic > Counter
+                                               > Mobility)
+    disqualify the winner from future picks
+    residual -= 1
+
+→ BossAdaptation(shares[0..4]) with Σ == 100 exactly
+```
+
+`BossResolver.GenerateEchoBoss(id, memory)` — selection only, no
+scaling:
+
+```
+adaptation = memory.Normalize()             ← Neutral on empty memory
+
+behavior =
+  if adaptation.IsNeutral       → echo.neutral       (catalogue constant)
+  else argmax of the 5 axes     → echo.aggression / echo.defense /
+                                  echo.magic / echo.counter /
+                                  echo.mobility
+                                  (ties broken by field order)
+
+profileId = ResolveWeaponProfileId(memory)  ← weighted, see below
+
+return BossEcho(behavior, adaptation, profileId)
+```
+
+Critical invariant: the chosen `BossBehavior`'s `BaseDamage`,
+`BaseRange`, and `BaseCooldownTicks` are constants in the catalogue.
+The magnitude of the player's memory does **not** alter them — it can
+only change *which* behavior is returned.
+
+`BossResolver.ResolveWeaponProfileId(memory)` — weighted resolution
+(replaces the previous single-counter argmax):
+
+```
+if memory.IsEmpty             → "default"
+
+affinity table (rows = profiles, columns = the 5 counters):
+                  DD   DT   MD   PA   DC
+  berserker       10    1    2    1    1
+  bulwark          1   10    1    2    1
+  arcane           2    1   10    1    1
+  counter          1    2    1   10    1
+  cyclone          1    1    2    1   10
+
+score[p] = Σ memory.counter[i] × affinity[p][i]
+
+profileId = argmax_p score[p]               ← ties: catalogue order
+                                              (berserker > bulwark >
+                                               arcane > counter >
+                                               cyclone)
+```
+
+Every counter contributes to every profile's score — that's what
+"weighted" buys vs. the old single-counter argmax. A counter that's
+*not* the largest can still influence the outcome via its weight
+against profiles that prize it.
+
+`BossResolver.ResolveReward(bossId, memory, ts)` — score formula is
+unchanged; only the embedded `WeaponProfileId` now flows through the
+weighted resolver:
+
+```
+bonus   = DamageDealt + 2·Parries + DashCount
+penalty = DamageTaken · 5
+score   = clamp(1000 + 10·bonus - penalty, 0, int.MaxValue)
+profileId = ResolveWeaponProfileId(memory)        ← weighted
+```
+
+### 13.4 Rules followed (per the task contract)
+
+| Rule                  | How                                                                                                  |
+| --------------------- | ---------------------------------------------------------------------------------------------------- |
+| No AI learning        | Resolver is a pure deterministic function; no model, no state, no adaptation.                        |
+| No ML                 | Integer math only. No `System.Random`. No neural net / training surface anywhere in the module.      |
+| No save               | No reference to `Infrastructure.Save`; `BossMemory` is an input, never persisted by Boss.            |
+| No UI                 | No reference to `Presentation`.                                                                      |
+| Static patterns       | `BossBehavior.Patterns` is a fixed `IReadOnlyList<string>` set at construction; no runtime mutation. |
+| **Static stats**      | Echo behaviors carry authored constants for damage / range / cooldown. The resolver picks but does not scale them. |
+| **No telemetry scaling** | `GenerateEchoBoss` derives **neither** `BaseMaxHealth` nor any `Base*` field from memory — those numbers are catalogue constants. |
+| Echo uses memory      | `GenerateEchoBoss(id, memory)` reads memory only to *select* an echo behavior + adaptation + weapon profile Id. |
+| Telemetry-driven      | `BossMemory.FromState(TelemetryState)` is the only memory ingress, reading the same 5 counters.      |
+| **Weighted profile**  | `ResolveWeaponProfileId` uses a 5×5 affinity dot-product, not an argmax over a single counter — every metric contributes. |
+| Event-driven          | Start / Advance / Complete publish typed `IEvent` structs; Complete also re-publishes Core BossDefeated. |
+| Deterministic         | Integer math throughout; phase order validated; resolver outputs are pure functions of inputs; LRM tie-breaks are field-order, never random. |
+| No sibling references | Boss references only `Core` + `Data`; weapon profile crosses as a string.                            |
+
+### 13.5 Tests
+
+`Tests/ChaosWorld.Gameplay.Boss.Tests.asmdef` references the module
+under test plus `Core`, `Data`, and the Unity test runners — same
+allow-list policy the validator enforces for every `*.Tests` asmdef.
+The asmdef intentionally does **not** reference Combat / Weapon /
+World; if a future test needs cross-module behavior it belongs in
+Bootstrap's integration suite, not here.
+
+- `BossDefinitionTests` — `BossPhase` rejects empty Ids and
+  out-of-range / negative parameters; `BossBehavior` requires at least
+  one pattern, defensively copies the pattern list, and rejects
+  negative base stats; `BossDefinition` stores phases in strictly
+  descending threshold order (and *rejects* ascending input);
+  `BossDefinition` rejects orphan `BehaviorId` references and duplicate
+  behavior Ids; `GetBehavior` throws on unknown Ids;
+  `BossMemory.Empty.IsEmpty`; `BossMemory.FromState(TelemetryState)`
+  preserves every field and reports the total; the struct rejects
+  negative inputs. **`BossAdaptation`**: `Neutral` is all-zeros and
+  reports `IsNeutral`; a (40, 30, 20, 10, 0) instance has `Total=100`
+  and `IsNormalized`; negative fields throw; any sum other than 0 or
+  100 throws; field-wise equality and hashing. **`Normalize()`**:
+  empty memory → `Neutral`; a single counter → 100% to its 1:1 axis;
+  even split `(1,1,1,1,1)` → `(20,20,20,20,20)`; two-counter case
+  `(3,1)` → `(75,25,0,0,0)`; truncation cases always sum to exactly
+  `100`; the LRM redistribution gives `(34,33,33,0,0)` for
+  `(1,1,1,0,0)` and `(43,15,14,14,14)` for `(3,1,1,1,1)`; same memory
+  through fresh instances yields identical adaptations (determinism).
+- `BossResolverTests` — empty memory → `"default"` profile; each of
+  the five dominant-counter cases maps to its expected profile Id under
+  *weighted* resolution; multi-counter inputs demonstrate every counter
+  contributes to the score; ties resolve by catalogue order
+  (berserker > bulwark > … > cyclone); reward score follows the
+  `1000 + 10·bonus - penalty` formula exactly; score clamps to zero
+  for runaway penalties; reward's `WeaponProfileId` goes through the
+  weighted resolver, not argmax. **`GenerateEchoBoss`**: empty memory →
+  `echo.neutral` behavior + `BossAdaptation.Neutral` + `"default"`
+  profile; each of the five dominant-axis memories picks the matching
+  echo behavior + paired weapon profile; the returned behavior's
+  damage / range / cooldown are **identical** for `DamageDealt=10` vs
+  `DamageDealt=10_000_000` (the no-scaling guarantee); the aggression
+  catalogue entry has the documented constants 60 / 120 / 50; neutral
+  catalogue has 50 / 100 / 60; adaptation ties pick the earlier-axis
+  behavior; fresh resolver instances agree on identical input
+  (determinism); the resolver rejects null / empty Ids.
+- `BossRuntimeTests` — null bus throws; `GetEncounter` returns `null`
+  before `StartEncounter`; `StartEncounter` registers the encounter,
+  publishes `BossEncounterStarted`, replaces any existing encounter for
+  the same target without faking a `BossEncounterCompleted`;
+  `AdvancePhase` returns `false` (silently, no event) for unknown
+  targets / completed / already-final phases, and otherwise publishes
+  `BossPhaseAdvanced` with previous + current phase indices and the
+  new behavior Id; effective damage / cooldown scale per phase
+  (P2 with `dmg%=120, cd%=90` on `BaseDamage=20, BaseCD=50` yields
+  exactly `24` / `45`); `BossSnapshot` mirrors live encounter state;
+  `Complete` returns the reward, publishes both `BossEncounterCompleted`
+  and `Core.Events.Domain.BossDefeated`, and a second `Complete` call
+  is a silent no-op; `GenerateEchoBoss` on the runtime returns the
+  same `BossEcho` value as the resolver's direct call; a full
+  Start → Advance → Advance → Complete lifecycle emits the expected
+  events in order.
+
+A minimal `RecordingBus` (`TestSupport.cs`) is included for the same
+reason the Weapon / Combat test asmdefs ship one: `Infrastructure.Event`
+is a Bootstrap-only leaf and is unavailable to tests by policy. The
+same file also ships a `Defs.ThreePhaseBoss(...)` factory so runtime
+tests share a deterministic 3-phase boss without re-declaring it.
+
+---
+
+## 14. What this foundation still does *not* decide
 
 Deliberately left open until requested:
 
