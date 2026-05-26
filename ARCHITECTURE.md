@@ -2498,7 +2498,227 @@ tests by policy. The same file ships a `TestVisitor` adapter and a
 
 ---
 
-## 16. What this foundation still does *not* decide
+## 16. Ending Runtime
+
+`Gameplay/Ending/` is the run-completion sibling: the final boss falls,
+a portal opens, the player walks in, and the run is summarised and
+archived. The module is unusual because it has to read state from
+**every** other gameplay sibling — but the sibling-isolation rule
+still applies. Resolution: the asmdef references **`Core` + `Data`
++ the `Gameplay` umbrella only**, and Bootstrap (which has visibility
+into every sibling) is responsible for projecting cross-sibling state
+down to local shadow shapes (`RunBossMemory`, `RunBossEcho`,
+`WorldDelta`) before handing them to Ending through `IRunSource`.
+
+### Public API
+
+| Type / Member                                                  | Kind         | Purpose                                                                                                  |
+|----------------------------------------------------------------|--------------|----------------------------------------------------------------------------------------------------------|
+| `EndingCondition` (struct)                                     | data         | `FinalBossId` + `BossesDefeated` + `TriggeredAtTicks`. Carries the "what triggered the ending" record.    |
+| `EndingPortal` (struct)                                        | data         | Immutable view of the portal. `PortalId`, `Condition`, `SpawnedAtTicks`, `Entered`, target id + tick.    |
+| `EndingReward` (struct)                                        | data         | The resolver's "outcome card": `Title` + `Score` + `WeaponProfileId` + `RunBossEcho`.                    |
+| `RunBossAdaptation` (struct)                                   | shadow data  | Shadow of `Boss.BossAdaptation` (5 percentages summing to 0 or 100).                                     |
+| `RunBossMemory` (struct)                                       | shadow data  | Shadow of `Boss.BossMemory` (5 `long` counters).                                                          |
+| `RunBossEcho` (struct)                                         | shadow data  | Shadow of `Boss.BossEcho`: `BehaviorId : string`, `Adaptation`, `WeaponProfileId : string`.               |
+| `WorldDelta` (struct)                                          | shadow data  | Input shadow: `Seed`, `TicksElapsed`, `ModifiedChunkCount`.                                              |
+| `WorldSnapshot` (struct)                                       | data         | Output shadow embedded in `RunSummary` — same shape as `WorldDelta` today, kept separate for future drift.|
+| `RunMetrics` (struct)                                          | data         | The 11 canonical metrics. `From(TelemetryState, WorldEcologyState, ...)` adapter included.               |
+| `RunSummary` (struct)                                          | data         | Immutable record: `Reward` + `Metrics` + `WorldSnapshot` + `GeneratedAtTicks`.                            |
+| `RunSnapshot` (struct)                                         | data         | Runtime view: current portal, lock flag, archived count.                                                  |
+| `RunArchive` (class)                                           | data         | Append-only collection of `RunSummary`. No remove / overwrite / re-order.                                |
+| `IRunSource`                                                   | interface    | Read-only input contract Bootstrap implements (Telemetry, Ecology, BossMemory, BossEcho, World, ...).    |
+| `IRunTarget`                                                   | interface    | Identity-only interface for the actor entering the portal (`RunTargetId`).                                |
+| `EndingResolver` (class)                                       | pure logic   | `ResolveTitle`, `ResolveScore`, `ResolveReward`, `ResolveSummary`. No state, no I/O.                      |
+| `EndingRuntime` (class)                                        | façade       | `SpawnPortal` / `Interact` / `GenerateSummary` / `Archive` / `Snapshot`.                                  |
+| `Events.PortalSpawned`                                         | event        | Fired the one time `SpawnPortal` actually creates a portal.                                              |
+| `Events.PortalEntered`                                         | event        | Fired the one time `Interact` succeeds (subsequent calls suppress).                                      |
+| `Events.RunCompleted`                                          | event        | Fired by `GenerateSummary`; carries the full `RunSummary`.                                                |
+| `Events.ArchiveCreated`                                        | event        | Fired by `Archive`; carries the assigned index + the summary.                                            |
+
+### Class diagram
+
+```
+                       +-----------------+
+                       |   IRunTarget    |
+                       |   RunTargetId   |
+                       +--------+--------+
+                                |
+                                v   ── Bootstrap calls Interact(target)
++-------------+   uses    +-----+--------+   SpawnPortal/Interact   +----------------+
+| EndingResolver|<--------+ EndingRuntime  +------------------------>|  EndingPortal  |
++-------------+           +----+-----+-----+                          | (state value)  |
+        ^                      |     |                                +----------------+
+        |                      |     | publishes
+        | uses                 |     v
+        |                      | +-----------------+
+        |                      | |  IEventBus      |
+        |                      | | (optional)      |
+        |                      | +-----------------+
+        |                      v
+        |              +-------+----------+    append-only
+        |              |  RunArchive       |
+        |              +-------------------+
+        |
+        | reads
+        v
++-------------+    project   +-----------------+
+|  IRunSource +<-------------+    Bootstrap    +-------------- Boss / Weapon / NPC / World
++------+------+              +-----------------+               (sibling adapters)
+       |
+       v   (composes)
++-------------+   +-------------+   +----------------+
+|  RunMetrics |   | EndingReward|   |  WorldSnapshot |
++------+------+   +------+------+   +--------+-------+
+       |                 |                   |
+       +------ embed ----+-------------------+
+                            |
+                            v
+                     +-------------+
+                     |  RunSummary  |   ── immutable, archive payload
+                     +-------------+
+
+Events:
+  PortalSpawned → PortalEntered → RunCompleted → ArchiveCreated
+```
+
+### Ending flow
+
+The spec's five-step flow maps onto four Bootstrap-driven runtime calls.
+Each runtime call publishes exactly one event; Bootstrap drives the
+chain by subscribing to those events.
+
+1. **Final boss defeated.** Bootstrap subscribes to `Boss.Events.Domain.BossDefeated`
+   (or the module-local Boss event) and, when the `FinalBossId` falls,
+   builds an `EndingCondition` and calls:
+   ```
+   runtime.SpawnPortal(condition, ts);
+   → publishes PortalSpawned   (spec: "spawn once, persist until used")
+   ```
+   Subsequent calls while the portal exists are no-ops — no second event.
+
+2. **Player interacts.** Bootstrap reads the player's collision against
+   the portal entity and forwards:
+   ```
+   runtime.Interact(target, ts);
+   → publishes PortalEntered   (spec: "ignore repeated interaction")
+   → flips the run-locked flag → SpawnPortal / Interact become no-ops
+   ```
+
+3. **Generate summary.** Bootstrap gathers the cross-sibling projection
+   (Boss → `RunBossMemory` / `RunBossEcho`, Weapon → `WeaponProfileId`,
+   NPC → nested affinities, World → `WorldDelta`), wraps it in an
+   `IRunSource`, and calls:
+   ```
+   var summary = runtime.GenerateSummary(source, ts);
+   → publishes RunCompleted(summary)
+   ```
+   The resolver assembles `RunMetrics`, picks `Title`, computes `Score`,
+   passes `WeaponProfileId` + `BossEcho` through verbatim, and builds
+   the `WorldSnapshot` from `WorldDelta`.
+
+4. **Archive.**
+   ```
+   runtime.Archive(summary, ts);
+   → publishes ArchiveCreated(index, summary, ts)
+   ```
+   The archive is append-only — once an index is assigned it never
+   shifts; entries are never overwritten.
+
+5. **End session.** Bootstrap responsibility — the Ending module
+   simply leaves the run locked and waits.
+
+### Title resolution
+
+Argmax over the four world-axis counts in `RunMetrics`, with ties broken
+by catalogue priority `Slayer ≻ Prospector ≻ Tyrant ≻ Architect`. If
+every axis is zero the title is `The Wanderer`.
+
+| Dominant axis        | Title          |
+|----------------------|----------------|
+| `MonsterKilled`      | The Slayer     |
+| `ResourceMined`      | The Prospector |
+| `NpcKilled`          | The Tyrant     |
+| `BlocksPlaced`       | The Architect  |
+| (all four = 0)       | The Wanderer   |
+
+### Score formula
+
+Pure weighted-sum, integer math, clamped at zero:
+
+```
+score = damage_dealt   * 1
+      + magic_dealt    * 2
+      + parries        * 10
+      + dash_count     * 1
+      + monster_killed * 20
+      + resource_mined * 5
+      + blocks_placed  * 1
+      + bosses_defeated * 500
+      - damage_taken   * 1
+      - npc_killed     * 10
+score = max(0, score)
+```
+
+Weights live as public `const long` on `EndingResolver` so tests and
+this document pin the same numbers.
+
+### Rules followed
+
+- **No New Game+, no restart.** Once the run is locked it stays
+  locked — `SpawnPortal` / `Interact` are permanent no-ops after that
+  point. No path resets the runtime.
+- **No save coupling.** `RunArchive` is in-memory only; the Ending
+  module references neither `ChaosWorld.Infrastructure.Save` nor any
+  Save DTO type. Persistence is left to a future Bootstrap + Save
+  integration.
+- **No UI, no combat.** Asmdef references are `Core` + `Data` + the
+  Gameplay umbrella only — no `Presentation`, no `Combat`. The module
+  doesn't compute hit, damage, or HP.
+- **Deterministic + immutable outputs.** All public output types are
+  `readonly struct` (`EndingReward`, `RunSummary`, `RunMetrics`,
+  `WorldSnapshot`, …). Integer math throughout, no `System.Random`,
+  no floats, no time access.
+- **Event-driven.** Each of the four runtime methods publishes
+  exactly one event; the orchestration is owned by Bootstrap through
+  subscriptions, not by Ending.
+- **Sibling isolation.** The Ending asmdef cannot — and does not —
+  reference World / Combat / Weapon / Boss / Ecology / NPC. The
+  shadow types (`RunBossMemory`, `RunBossEcho`, `RunBossAdaptation`,
+  `WorldDelta`) are intentional duplication at the boundary, the same
+  pattern Boss uses for `BossMemory.FromState(TelemetryState)` and
+  Ecology uses for `EcologyTelemetry.FromState(WorldEcologyState)`.
+
+### Tests
+
+`Gameplay/Ending/Tests/ChaosWorld.Gameplay.Ending.Tests.asmdef`:
+
+- `EndingResolverTests` — title for every dominant axis (4 + wanderer),
+  catalogue-order tiebreak (`Slayer`-priority and a mid-table tie),
+  score weight check (single canonical mix asserted exactly to 1319),
+  negative-subtotal clamp, boss-weight dominance, reward
+  passthrough, summary composition, determinism, null-source.
+- `EndingRuntimeTests` — ctor validation, `SpawnPortal` idempotency +
+  post-lock no-op, `Interact` first-call-wins semantics + repeat
+  suppression + target validation, `GenerateSummary` works without a
+  portal (pure helper), `Archive` index contiguity + uninitialized
+  rejection + event count, `Snapshot` tracks portal / lock / count,
+  full-flow event ordering (`PortalSpawned → PortalEntered → RunCompleted
+  → ArchiveCreated`), and end-to-end determinism across two parallel
+  runtimes.
+- `RunArchiveTests` — empty archive, out-of-range indexer, append-only
+  stable indices, uninitialized-summary rejection (must not grow the
+  archive).
+- `RunSummaryTests` — argument validation on every shadow / value type
+  (`RunBossAdaptation`, `RunBossMemory`, `RunBossEcho`, `WorldDelta`,
+  `EndingReward`, `EndingCondition`, `RunMetrics.From`), equality
+  contracts, `WorldSnapshot.FromDelta` field copy.
+
+A minimal `RecordingBus` + `TestTarget` + `TestSource` (`TestSupport.cs`)
+match the pattern from every other module test suite.
+
+---
+
+## 17. What this foundation still does *not* decide
 
 Deliberately left open until requested:
 

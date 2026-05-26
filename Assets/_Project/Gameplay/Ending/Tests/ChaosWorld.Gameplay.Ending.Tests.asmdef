@@ -1,0 +1,24 @@
+{
+    "name": "ChaosWorld.Gameplay.Ending.Tests",
+    "rootNamespace": "ChaosWorld.Gameplay.Ending.Tests",
+    "references": [
+        "ChaosWorld.Gameplay.Ending",
+        "ChaosWorld.Core",
+        "ChaosWorld.Data",
+        "UnityEngine.TestRunner",
+        "UnityEditor.TestRunner"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "nunit.framework.dll"
+    ],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "UNITY_INCLUDE_TESTS"
+    ],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
