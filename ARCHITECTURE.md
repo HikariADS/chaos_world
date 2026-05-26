@@ -72,8 +72,27 @@ Assets/
     │   └── ChaosWorld.Content.asmdef
     ├── Gameplay/                        ← mechanics (the verbs)
     │   ├── ChaosWorld.Gameplay.asmdef
-    │   ├── World/
-    │   │   └── ChaosWorld.Gameplay.World.asmdef
+    │   ├── World/                        ← runtime world (chunks, generation)
+    │   │   ├── ChaosWorld.Gameplay.World.asmdef
+    │   │   ├── Block.cs
+    │   │   ├── IChunk.cs
+    │   │   ├── Chunk.cs
+    │   │   ├── CellMutation.cs           ← OldBlock, NewBlock, Timestamp
+    │   │   ├── ChunkDelta.cs             ← cell → CellMutation
+    │   │   ├── ChunkGenerator.cs
+    │   │   ├── ChunkManager.cs
+    │   │   ├── WorldSeed.cs              ← + Derive(string stream)
+    │   │   ├── WorldClock.cs             ← AdvanceTicks(long), no Tick(TimeSpan)
+    │   │   ├── WorldBounds.cs
+    │   │   ├── StructurePlacement.cs
+    │   │   ├── WorldRuntime.cs           ← AdvanceTicks(long), no Tick(TimeSpan)
+    │   │   └── Tests/
+    │   │       ├── ChaosWorld.Gameplay.World.Tests.asmdef
+    │   │       ├── WorldPrimitivesTests.cs
+    │   │       ├── ChunkTests.cs
+    │   │       ├── ChunkGeneratorTests.cs
+    │   │       ├── ChunkManagerTests.cs
+    │   │       └── WorldRuntimeTests.cs
     │   ├── Weapon/
     │   │   └── ChaosWorld.Gameplay.Weapon.asmdef
     │   └── Boss/
@@ -172,6 +191,9 @@ ChaosWorld.Infrastructure.Event.Tests (Tests) → Core, Infrastructure.Event,
                                                  UnityEngine.TestRunner,
                                                  UnityEditor.TestRunner
 ChaosWorld.Data.Tests                 (Tests) → Data,
+                                                 UnityEngine.TestRunner,
+                                                 UnityEditor.TestRunner
+ChaosWorld.Gameplay.World.Tests       (Tests) → Gameplay.World, Data,
                                                  UnityEngine.TestRunner,
                                                  UnityEditor.TestRunner
 ```
@@ -716,7 +738,290 @@ and the runtime types reach no Core API). Validator-enforced.
 
 ---
 
-## 10. What this foundation still does *not* decide
+## 10. World Runtime
+
+First gameplay subdomain to land. Lives in `ChaosWorld.Gameplay.World`
+(references: `Core`, `Data`, `Gameplay`). Pure C# at runtime — no
+`UnityEngine.*`, no tilemap, no rendering, no AI, no combat, no save
+integration.
+
+### 10.1 Public API (façade)
+
+```
+WorldRuntime
+├── Generate(WorldSeed seed,
+│            IReadOnlyList<StructurePlacement> structures = null)
+├── Load   (ChunkKey)   → IChunk          // streaming-style: callers decide
+├── Unload (ChunkKey)   → bool            // chunk dropped, delta retained
+├── GetBlock(int worldX, int worldY)      → Block
+├── SetBlock(int worldX, int worldY, Block)        // records CellMutation
+├── AdvanceTicks(long ticks)              // → WorldClock.AdvanceTicks
+├── ToChunk(worldX, worldY)               → ChunkKey   (static, floor-divides)
+├── IsLoaded(ChunkKey)
+├── LoadedChunkKeys   : IEnumerable<ChunkKey>
+├── ModifiedChunkKeys : IEnumerable<ChunkKey>
+└── TryGetDelta(ChunkKey, out ChunkDelta)
+
+WorldSeed
+├── Value : ulong
+├── DeriveChunkSeed(ChunkKey) → ulong
+└── Derive(string stream)     → WorldSeed   e.g. "terrain", "caves",
+                                                  "ore", "structure"
+
+WorldClock
+├── TimeTicks : long
+├── Time      : TimeSpan
+├── AdvanceTicks(long ticks)              // ticks ≥ 0
+└── Reset(long ticks = 0)
+
+IChunk / Chunk
+├── Key, Size, Get(lx,ly), Set(lx,ly,block)
+└── IsDirty : bool                        // flips on the first changing Set
+                                          // (no `Version` counter)
+
+ChunkDelta
+├── Key : ChunkKey
+├── Set(lx, ly, Block oldBlock, Block newBlock, long timestamp)
+│       // Cumulative: first call records pristine OldBlock; subsequent
+│       // calls on the same cell preserve OldBlock and only update
+│       // NewBlock + Timestamp.
+├── TryGet(lx, ly, out CellMutation)
+├── ApplyTo(IChunk)                       // dispatches NewBlock per cell
+├── Enumerate() → (lx, ly, CellMutation)
+├── MutationCount, IsEmpty, Clear()
+
+CellMutation  (readonly struct, [Serializable])
+└── OldBlock : Block,  NewBlock : Block,  Timestamp : long
+```
+
+Contract:
+1. `Generate(seed)` must be called once before any chunk / block API.
+2. Reads of an out-of-bounds cell return `Block.Air`. Writes to an
+   out-of-bounds cell throw `ArgumentOutOfRangeException`.
+3. Reads / writes targeting an unloaded chunk throw
+   `InvalidOperationException`. The runtime never silently loads chunks
+   (chunk streaming is a higher-level concern).
+4. Identical `(seed, structures, key)` always yields a byte-identical
+   chunk (no `System.Random`, no time, no IO in the generator).
+5. `SetBlock` is no-op when the new value equals the current cell; the
+   chunk is not marked dirty and no `CellMutation` is recorded.
+
+### 10.2 Class diagram
+
+```
+                   ┌─────────────────────────┐
+                   │      WorldRuntime       │   public façade
+                   │ Generate / Load /       │
+                   │ GetBlock / SetBlock /   │
+                   │ AdvanceTicks(long)      │
+                   └─────────────────────────┘
+                       │             │
+                       ▼             ▼
+              ┌─────────────┐    ┌──────────────────┐
+              │ ChunkManager│    │   WorldClock     │
+              │ • loaded[]  │    │ • TimeTicks(long)│
+              │ • deltas[]  │    │ • AdvanceTicks   │
+              └─────────────┘    └──────────────────┘
+                  │       │
+                  ▼       ▼
+        ┌────────────┐   ┌─────────────────────────┐
+        │ChunkGener. │   │       ChunkDelta        │ (per chunk; survives unload)
+        │ • terrain  │   │ Key                     │
+        │ • caves    │   │ Set(lx,ly, old, new, t) │
+        │ • ore      │   │ TryGet → CellMutation   │
+        │ • structure│   │ ApplyTo(IChunk)         │
+        │ (4 streams │   └─────────────────────────┘
+        │  via Derive│              │  contains
+        │  ("name")) │              ▼
+        └────────────┘     ┌─────────────────────┐
+              │            │   CellMutation      │ readonly struct
+              │ Generate   │ OldBlock : Block    │ [Serializable]
+              │            │ NewBlock : Block    │
+              │            │ Timestamp: long     │
+              ▼            └─────────────────────┘
+            ┌─────────────────────┐
+            │       Chunk         │  Block[Size*Size]
+            │  • Key (ChunkKey)   │  IsDirty : bool
+            │  • Size = 32        │  (no Version counter)
+            │  • Get / Set / Raw  │
+            └─────────────────────┘
+                       ▲ implements
+                       │
+                  ┌──────────┐
+                  │  IChunk  │  Key, Size, Get, Set, IsDirty
+                  └──────────┘
+
+Supporting value types (all readonly struct, all [Serializable]):
+   WorldSeed        Mix64, DeriveChunkSeed, Derive(string) ← named streams
+   WorldBounds      Unbounded | Box(min,max).Contains
+   StructurePlacement   (id, anchorChunk, lx,ly, w,h, blockId).OverlapsChunk
+   Block            (ushort Id)        + BlockId.{Air, Stone, Dirt,
+                                          Grass, Ore, Structure}
+```
+
+`Chunk.Size = 32` (constant edge length, block-space).
+
+### 10.3 Chunk lifecycle
+
+```
+caller                WorldRuntime              ChunkManager           ChunkGenerator
+  │                       │                          │                       │
+  │  Generate(seed)       │                          │                       │
+  │ ────────────────────▶ │                          │                       │
+  │                       │ new ChunkGenerator(seed, structs)                │
+  │                       │ new ChunkManager(gen, bounds)                    │
+  │                       │                          │                       │
+  │  Load(key)            │                          │                       │
+  │ ────────────────────▶ │  Load(key)               │                       │
+  │                       │ ───────────────────────▶ │                       │
+  │                       │                          │  bounds.Contains(key) │
+  │                       │                          │  cached? → return     │
+  │                       │                          │  else:                │
+  │                       │                          │   Generate(key) ──────▶ │
+  │                       │                          │ ◀──── pristine Chunk    │
+  │                       │                          │  delta.ApplyTo(chunk) (replays mutations)
+  │                       │                          │  cache and return     │
+  │                       │ ◀────── IChunk           │                       │
+  │ ◀──────── IChunk      │                          │                       │
+  │                       │                          │                       │
+  │  SetBlock(wx,wy,b)    │                          │                       │
+  │ ────────────────────▶ │ key,lx,ly = ToChunk(wx,wy)                       │
+  │                       │ chunk = mgr.GetLoaded(key)  (throws if null)     │
+  │                       │ old = chunk.Get(lx,ly); if old == b → return     │
+  │                       │ chunk.Set(lx,ly,b)       (flips IsDirty)         │
+  │                       │ mgr.GetOrCreateDelta(key)                        │
+  │                       │   .Set(lx,ly, old, b, Clock.TimeTicks)           │
+  │                       │   → records CellMutation(old, b, t)              │
+  │                       │                          │                       │
+  │  Unload(key)          │                          │                       │
+  │ ────────────────────▶ │  Unload(key)             │                       │
+  │                       │ ───────────────────────▶ │ remove from loaded[]  │
+  │                       │                          │ delta[key] retained   │
+  │                       │                          │                       │
+  │  Load(key)  again     │                          │                       │
+  │ ────────────────────▶ │ → Generate again → delta.ApplyTo → return        │
+  │                       │ (deterministic re-creation: same seed, same key, │
+  │                       │  same generator → same pristine chunk, then the  │
+  │                       │  retained delta is re-applied.)                  │
+```
+
+### 10.4 Generation passes
+
+The master `WorldSeed` is split into four independent streams via
+`WorldSeed.Derive(string)` at generator construction:
+
+| Stream name   | Used by                                              |
+| ------------- | ---------------------------------------------------- |
+| `"terrain"`   | `SurfaceHeight(terrainSeed, globalX)` (pass 1)       |
+| `"caves"`     | per-cell carve hash (pass 2)                         |
+| `"ore"`       | per-cell ore hash (pass 3)                           |
+| `"structure"` | reserved for future fixed-placement procgen (pass 4) |
+
+`Derive` hashes the stream name through FNV-1a 64-bit (stable across
+runtimes — `string.GetHashCode` is **not** used) and XORs / mixes it
+with the master seed. The contract is "different names diverge, same
+name converges". Adding or changing the carving algorithm cannot
+accidentally shift terrain or ore.
+
+The generator runs in this fixed order per chunk:
+
+| # | Pass         | Source       | Behaviour                                                                                                |
+| - | ------------ | ------------ | -------------------------------------------------------------------------------------------------------- |
+| 1 | Terrain      | procedural   | `SurfaceHeight(terrainSeed, globalX)` ∈ [-16, 16]. Air above, Grass at the line, Dirt for 3 cells, Stone below. |
+| 2 | Caves        | procedural   | Per-cell hash against `caveSeed`; if `hash & 0xFF < 14` (~5.5%) and cell is solid → Air.                  |
+| 3 | Resources    | procedural   | Per-cell hash against `oreSeed`; if `hash & 0xFF < 4` (~1.5%) and cell is Stone → Ore.                    |
+| 4 | Structures   | fixed        | Every `StructurePlacement` whose footprint overlaps the chunk is stamped on top. Multi-chunk OK.          |
+
+All hashes go through `WorldSeed.Mix64` (SplitMix64 finalizer). No
+`System.Random`, no clock, no IO. The output is byte-stable across runs,
+machines and platforms.
+
+### 10.5 ChunkDelta vs `WorldState.ModifiedChunks`
+
+| Layer                      | Type                                                        | Purpose                                                                                                                                                              |
+| -------------------------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Runtime (Gameplay.World)   | `ChunkDelta` — `Dictionary<cellIdx, CellMutation>` per chunk | Mutation tracker that survives unload/reload **in memory**. Each entry is a `CellMutation { OldBlock, NewBlock, Timestamp }`, cumulative from the pristine value.    |
+| Persistence (Data.Runtime) | `WorldState.ModifiedChunks : IReadOnlyList<ChunkKey>`       | The set of chunks the player has touched, intended for serialisation.                                                                                                |
+
+`ChunkDelta` and `WorldState` know nothing about each other. Mapping
+between them is a future boundary concern owned by whichever module
+eventually wires save integration (currently locked).
+
+`CellMutation` semantics:
+- `OldBlock` — the pristine value at the moment the cell was **first**
+  mutated. Repeated writes to the same cell preserve this — the field
+  always represents the diff against the generator.
+- `NewBlock` — the current overridden value (latest write).
+- `Timestamp` — `WorldClock.TimeTicks` at the latest write
+  (`long` ticks; same scale as `TimeSpan.Ticks`).
+
+### 10.6 Rules followed (per the task contract)
+
+| Rule                  | How                                                                                                                       |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| 2D only               | All addressing is `(x, y)` over `int`. No depth, no Z, no 3D types anywhere in the API surface.                            |
+| Deterministic gen     | `WorldSeed.Mix64`, per-cell hashing, no `System.Random`, no time, no IO. Test asserts identical chunks for identical seed. |
+| Seed based            | `Generate(WorldSeed seed, …)` is the only entry; the seed flows through `DeriveChunkSeed(key)` into every pass.            |
+| Chunk streaming ready | `Load` / `Unload` are explicit. The runtime never auto-loads on read. `Get/SetBlock` throw on an unloaded chunk.            |
+| No combat / AI        | Module has no health, damage, agent, behaviour tree, or perception type.                                                  |
+| No save integration   | No reference to `Infrastructure.Save` or `Core.Save`. `ChunkDelta` is in-memory only.                                     |
+| No rendering          | No `MonoBehaviour`, no `UnityEngine.Object`, no mesh / sprite / camera type.                                              |
+| No tilemap            | No reference to `UnityEngine.Tilemaps.*`. Block grid is a plain `Block[]`.                                                |
+| Immutable WorldState  | Zero references to `ChaosWorld.Data.Runtime.WorldState` from this module.                                                 |
+| Hybrid gen            | Passes 1–3 = procedural (terrain / caves / resources); pass 4 = fixed (`StructurePlacement` for boss zones / landmarks).  |
+
+### 10.7 Tests
+
+`ChaosWorld.Gameplay.World.Tests` (NUnit, `UNITY_INCLUDE_TESTS`) covers:
+
+- `WorldPrimitivesTests` — `WorldSeed.DeriveChunkSeed` determinism +
+  distinctness; **`WorldSeed.Derive(string)`** determinism per stream,
+  different streams diverge, different master seeds diverge, null throws;
+  `WorldBounds` (unbounded vs box, invalid box throws);
+  **`WorldClock`** — zero start, `AdvanceTicks` accumulates, negative
+  delta throws, zero is a no-op, `Reset`; `StructurePlacement`
+  (full-inside-anchor overlap, multi-chunk border overlap, invalid size
+  throws).
+- `ChunkTests` — `Chunk` (default = all Air, not dirty; `Set` marks the
+  chunk dirty; setting an unchanged cell does not mark dirty;
+  out-of-range throws); **`ChunkDelta`** + **`CellMutation`** (empty
+  default; `Set` records `(OldBlock, NewBlock, Timestamp)`; repeated
+  `Set` on the same cell preserves the pristine `OldBlock` and updates
+  `NewBlock` + `Timestamp`; `ApplyTo` writes each `NewBlock` and marks
+  the chunk dirty; applying a delta to a foreign chunk throws;
+  out-of-range throws; `Enumerate` yields one tuple per cell;
+  `CellMutation` equality and default value).
+- `ChunkGeneratorTests` — determinism (same seed/key → identical chunk),
+  different seeds → at least one different cell, pristine chunk reports
+  `IsDirty == false`, surface row contains `Grass`/`Air` (using
+  `seed.Derive("terrain")`), structure stamp hits the expected cells,
+  structure outside chunk has no effect, multi-chunk structure stamps
+  both sides of the border.
+- `ChunkManagerTests` — `Load` caches and is idempotent; `Load`
+  out-of-bounds throws; `Unload` drops the cached chunk but retains the
+  delta; reload after unload reapplies the delta on top of regen;
+  `ModifiedChunkKeys` lists every chunk with a non-empty delta;
+  `DiscardDelta` removes it.
+- `WorldRuntimeTests` — every API throws before `Generate`; `Get/SetBlock`
+  on an unloaded chunk throws; after `Load` they work; `SetBlock` records
+  a `CellMutation` with the pristine `OldBlock`, the requested `NewBlock`,
+  and the current `WorldClock.TimeTicks` as `Timestamp`; repeated writes
+  on the same cell preserve `OldBlock` and update `NewBlock` + `Timestamp`;
+  same-value `SetBlock` is a no-op (no mutation recorded, no dirty flip);
+  modified chunks show up in `ModifiedChunkKeys`; unload + reload
+  preserves player-placed blocks; out-of-bounds reads return `Block.Air`,
+  out-of-bounds writes throw; `ToChunk` floor-divides correctly across
+  negative coords; **`AdvanceTicks(long)`** advances `WorldClock`,
+  negative delta throws; two `WorldRuntime` instances with the same seed
+  produce identical chunks (end-to-end determinism).
+
+Test asmdef references = `{ ChaosWorld.Gameplay.World, ChaosWorld.Data,
+UnityEngine.TestRunner, UnityEditor.TestRunner }` — minimal,
+validator-enforced.
+
+---
+
+## 11. What this foundation still does *not* decide
 
 Deliberately left open until requested:
 

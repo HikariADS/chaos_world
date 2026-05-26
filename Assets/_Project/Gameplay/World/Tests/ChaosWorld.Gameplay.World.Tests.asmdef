@@ -1,0 +1,23 @@
+{
+    "name": "ChaosWorld.Gameplay.World.Tests",
+    "rootNamespace": "ChaosWorld.Gameplay.World.Tests",
+    "references": [
+        "ChaosWorld.Gameplay.World",
+        "ChaosWorld.Data",
+        "UnityEngine.TestRunner",
+        "UnityEditor.TestRunner"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "nunit.framework.dll"
+    ],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "UNITY_INCLUDE_TESTS"
+    ],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
