@@ -50,6 +50,7 @@ namespace ChaosWorld.Tools.Editor
         private const string AsmContent             = "ChaosWorld.Content";
         private const string AsmGameplay            = "ChaosWorld.Gameplay";
         private const string AsmGameplayWorld       = "ChaosWorld.Gameplay.World";
+        private const string AsmGameplayCombat      = "ChaosWorld.Gameplay.Combat";
         private const string AsmGameplayWeapon      = "ChaosWorld.Gameplay.Weapon";
         private const string AsmGameplayBoss        = "ChaosWorld.Gameplay.Boss";
         private const string AsmUI                  = "ChaosWorld.Presentation.UI";
@@ -64,7 +65,7 @@ namespace ChaosWorld.Tools.Editor
 
         private static readonly string[] GameplayFamily =
         {
-            AsmGameplay, AsmGameplayWorld, AsmGameplayWeapon, AsmGameplayBoss
+            AsmGameplay, AsmGameplayWorld, AsmGameplayCombat, AsmGameplayWeapon, AsmGameplayBoss
         };
 
         private static readonly string[] InfrastructureFamily =
@@ -79,7 +80,7 @@ namespace ChaosWorld.Tools.Editor
         private static readonly string[] BootstrapOnlyLeaves =
         {
             AsmSave, AsmEvent, AsmUI,
-            AsmGameplayWorld, AsmGameplayWeapon, AsmGameplayBoss
+            AsmGameplayWorld, AsmGameplayCombat, AsmGameplayWeapon, AsmGameplayBoss
         };
 
         // Assemblies allowed to reference the leaves above.
@@ -245,6 +246,7 @@ namespace ChaosWorld.Tools.Editor
                 (AsmContent,          "Content"),
                 (AsmGameplay,         "Gameplay"),
                 (AsmGameplayWorld,    Path.Combine("Gameplay", "World")),
+                (AsmGameplayCombat,   Path.Combine("Gameplay", "Combat")),
                 (AsmGameplayWeapon,   Path.Combine("Gameplay", "Weapon")),
                 (AsmGameplayBoss,     Path.Combine("Gameplay", "Boss")),
                 (AsmUI,               Path.Combine("Presentation", "UI")),
@@ -498,7 +500,7 @@ namespace ChaosWorld.Tools.Editor
             Forbid(AsmContent, InfrastructureFamily, "edge:content->infrastructure");
 
             // Sibling gameplay subdomains must not see each other.
-            var subs = new[] { AsmGameplayWorld, AsmGameplayWeapon, AsmGameplayBoss };
+            var subs = new[] { AsmGameplayWorld, AsmGameplayCombat, AsmGameplayWeapon, AsmGameplayBoss };
             for (int i = 0; i < subs.Length; i++)
             {
                 var others = subs.Where((_, idx) => idx != i).ToArray();

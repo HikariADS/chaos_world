@@ -93,6 +93,40 @@ Assets/
     │   │       ├── ChunkGeneratorTests.cs
     │   │       ├── ChunkManagerTests.cs
     │   │       └── WorldRuntimeTests.cs
+    │   ├── Combat/                        ← runtime combat (attacks, damage, parry, iframes)
+    │   │   ├── ChaosWorld.Gameplay.Combat.asmdef
+    │   │   ├── Faction.cs                 ← byte-tagged factions (Player / Enemy / …)
+    │   │   ├── HitboxShape.cs             ← ForwardLine / Radius / Box
+    │   │   ├── AttackPhase.cs             ← Windup → Active → Recovery → Done
+    │   │   ├── DamageSource.cs            ← Melee / Projectile / Environment / Reflected
+    │   │   ├── IAttacker.cs
+    │   │   ├── IDamageable.cs
+    │   │   ├── IHitReceiver.cs
+    │   │   ├── Cooldown.cs                ← readonly struct, tick-based
+    │   │   ├── CombatClock.cs             ← AdvanceTicks(long)
+    │   │   ├── AttackDefinition.cs        ← immutable attack data
+    │   │   ├── AttackRuntime.cs           ← in-flight attack (phase tracker)
+    │   │   ├── AttackSequence.cs          ← combo chain
+    │   │   ├── DamageContext.cs           ← resolver → system input
+    │   │   ├── DamageResult.cs            ← system → events output
+    │   │   ├── Targeting.cs               ← faction + hitbox math (pure)
+    │   │   ├── HitResolver.cs             ← candidates → DamageContext stream
+    │   │   ├── DamageSystem.cs            ← applies damage, handles iframes
+    │   │   ├── CombatRuntime.cs           ← façade: BeginAttack/Dash/Parry, AdvanceTicks
+    │   │   ├── Events/                    ← combat-internal IEvent structs
+    │   │   │   ├── AttackStarted.cs
+    │   │   │   ├── AttackEnded.cs
+    │   │   │   ├── HitConfirmed.cs
+    │   │   │   ├── IframesGranted.cs
+    │   │   │   └── TargetDowned.cs
+    │   │   └── Tests/
+    │   │       ├── ChaosWorld.Gameplay.Combat.Tests.asmdef
+    │   │       ├── TestSupport.cs         ← RecordingBus + TestEntity
+    │   │       ├── CooldownTests.cs       (Cooldown + CombatClock)
+    │   │       ├── AttackRuntimeTests.cs  (AttackDefinition + AttackRuntime + AttackSequence)
+    │   │       ├── DamageSystemTests.cs
+    │   │       ├── HitResolverTests.cs    (Targeting + HitResolver)
+    │   │       └── CombatRuntimeTests.cs
     │   ├── Weapon/
     │   │   └── ChaosWorld.Gameplay.Weapon.asmdef
     │   └── Boss/
@@ -1021,7 +1055,268 @@ validator-enforced.
 
 ---
 
-## 11. What this foundation still does *not* decide
+## 11. Combat Runtime
+
+`Gameplay/Combat/` — 2D, deterministic, no animation, no VFX, no AI, no
+save integration, no UI, no physics engine. Pure C# orchestration of
+attacks, damage, parry, iframes, and combat-time events.
+
+### 11.1 Public API (façade)
+
+```
+CombatRuntime
+├── ctor(IEventBus bus, CombatClock clock = null)
+├── Clock : CombatClock        // AdvanceTicks(long)
+├── Damage : DamageSystem
+├── Hits   : HitResolver
+├── RegisterTarget(IDamageable)
+├── UnregisterTarget(IDamageable)
+├── BeginAttack(IAttacker, in AttackDefinition) → AttackRuntime (null if on cooldown)
+├── CancelAttack(AttackRuntime)
+├── BeginDash(IDamageable, dirX, dirY, distance, iframeTicks, cooldownTicks) → bool
+├── GrantIframes(IDamageable, iframeTicks, sourceTag)
+├── BeginParry(IDamageable, windowTicks, cooldownTicks) → bool
+├── IsParryActive(IDamageable) → bool
+├── GetCooldown(actorId, actionKey) → Cooldown
+└── AdvanceTicks(long ticks)     // drives clock, attack phases, hit resolution,
+                                 // parry-window expiry, AttackEnded
+```
+
+Contract:
+
+1. Every combat **action** publishes events. Action ↔ event matrix:
+
+   | Action                            | Events published                                                                |
+   | --------------------------------- | ------------------------------------------------------------------------------- |
+   | `BeginAttack` (succeeds)          | `AttackStarted`                                                                 |
+   | Active tick, target hit           | `HitConfirmed`, `DamageDealt`, `DamageTaken` (per **newly-resolved** target)    |
+   | Active tick, kills target         | (above) + `TargetDowned`                                                        |
+   | Active tick, parried              | `ParrySucceeded`                                                                |
+   | Attack reaches Done               | `AttackEnded` (`Cancelled = false`)                                             |
+   | `CancelAttack`                    | `AttackEnded` (`Cancelled = true`)                                              |
+   | `BeginDash`                       | `DashUsed` + `IframesGranted` (`SourceTag = "dash"`)                            |
+   | `GrantIframes`                    | `IframesGranted` (caller-supplied source tag)                                    |
+
+   The Active phase may span multiple ticks; resolution runs **every
+   tick** the attack is Active but each target is processed at most once
+   per swing. The dedup gate is `AttackRuntime.ResolvedTargets` — see §11.3.
+   `AttackEnded` carries no hit count: combat itself stores no
+   telemetry; a downstream subscriber aggregates `HitConfirmed` if needed.
+
+   `DamageDealt`, `DamageTaken`, `DashUsed`, `ParrySucceeded` live in
+   `Core.Events.Domain` (cross-cutting, telemetry-shared).
+   `AttackStarted`, `AttackEnded`, `HitConfirmed`, `IframesGranted`,
+   `TargetDowned` live in `Gameplay.Combat.Events` (combat-runtime-only).
+
+2. **Determinism**: no `System.Random`, no wall clock, no IO. Crits are
+   a flag on `AttackDefinition`, not RNG. `HitResolver` preserves the
+   candidate iteration order so identical (registry, attack) pairs
+   produce byte-identical event sequences.
+
+3. **Streaming-equivalent** of `WorldRuntime`: combat never invents
+   actors — callers register `IDamageable` targets explicitly via
+   `RegisterTarget`.
+
+4. **No engine coupling**: positions are `Data.Runtime.Common.Position2D`
+   (pure C# struct, no `Vector2`). No `MonoBehaviour`, no
+   `UnityEngine.Object`, no coroutines, no `UnityEvent`.
+
+5. Combat depends only on `Core` (event contracts + cross-cutting event
+   structs) and `Data` (`Position2D`, `HealthState`). Bootstrap injects
+   the concrete `EventBus` from `Infrastructure.Event` at composition
+   time; combat itself does **not** reference `Infrastructure.Event`,
+   keeping the dependency graph clean.
+
+### 11.2 Class diagram
+
+```
+                       ┌──────────────────────────────┐
+                       │        CombatRuntime         │   public façade
+                       │  BeginAttack / Dash / Parry  │
+                       │  AdvanceTicks(long)          │
+                       └──────────────────────────────┘
+                            │      │      │      │
+            ┌───────────────┘      │      │      └──────────────────┐
+            ▼                      ▼      ▼                         ▼
+     ┌────────────┐         ┌────────────┐  ┌──────────────────┐   ┌────────────┐
+     │CombatClock │         │HitResolver │  │  DamageSystem    │   │  IEventBus │
+     │ TimeTicks  │         │ Resolve →  │  │ Apply(in ctx) →  │   │  (Core)    │
+     │ Advance…   │         │ DmgContext │  │ DamageResult     │   └────────────┘
+     └────────────┘         └────────────┘  │ Parried(in ctx)  │
+                                ▲           └──────────────────┘
+                                │ uses
+                                ▼
+                          ┌────────────────┐
+                          │   Targeting    │  pure: faction + hitbox math
+                          └────────────────┘
+
+   In-flight attacks
+   ─────────────────
+        ┌─────────────────────┐         ┌────────────────────┐
+        │   AttackRuntime     │ holds → │ AttackDefinition   │ readonly struct
+        │ Phase / Elapsed     │         │ Id, BaseDamage,    │ Windup/Active/
+        │ ResolvedTargets     │         │ Hitbox, Range,     │ Recovery/Cooldown
+        │   (HashSet<string>) │         │ IsCritical, Source │
+        │ HasResolvedTarget   │         └────────────────────┘
+        │ MarkTargetResolved  │     ← per-target dedup; no count, no telemetry
+        └─────────────────────┘
+
+        ┌───────────────────┐
+        │  AttackSequence   │ combo chain: list<AttackDefinition> + ChainWindowTicks
+        └───────────────────┘
+
+   Cooldowns (per actor × action key)
+   ──────────────────────────────────
+        ┌───────────────────┐
+        │   Cooldown        │ readonly struct: ExpiresAtTicks
+        │   IsReady(now)    │ + TriggerAt(now, duration)
+        └───────────────────┘
+
+   Interfaces (implemented outside Combat)
+   ───────────────────────────────────────
+        IAttacker     { AttackerId, Position, FacingX/Y, Faction }
+        IDamageable   { TargetId, Position, Faction, Health, MaxHealth,
+                        IsAlive, IsIframed, IframeUntilTicks,
+                        ReceiveDamage(int), GrantIframes(long) }
+        IHitReceiver  { TryParry(in DamageContext) → bool,
+                        OnHit(in DamageResult) }  ← optional behavioural hook
+
+   Events (in Gameplay.Combat.Events, implementing Core.Events.IEvent)
+   ──────────────────────────────────────────────────────────────────
+        AttackStarted  AttackEnded  HitConfirmed  IframesGranted  TargetDowned
+```
+
+### 11.3 Combat loop
+
+```
+caller                    CombatRuntime                  DamageSystem / Resolver
+  │                            │                                 │
+  │ RegisterTarget(damageable) │                                 │
+  │ ─────────────────────────▶ │ _targets.Add(t)                 │
+  │                            │                                 │
+  │ BeginAttack(att, def)      │                                 │
+  │ ─────────────────────────▶ │ if cooldown not ready → null    │
+  │                            │ new AttackRuntime(att, def, t0) │
+  │                            │ trigger cooldown                │
+  │                            │ Publish(AttackStarted)          │
+  │                            │ (if WindupTicks == 0)           │
+  │                            │   ResolveIfActive(atk)          │
+  │ ◀──── AttackRuntime        │                                 │
+  │                            │                                 │
+  │ AdvanceTicks(N)            │                                 │
+  │ ─────────────────────────▶ │ Clock.AdvanceTicks(N)           │
+  │                            │ for each active attack:         │
+  │                            │   atk.AdvanceTicks(N)           │
+  │                            │   if Phase == Active:           │
+  │                            │     Resolve(atk, _targets) ───▶ │ iterate + filter
+  │                            │                                 │   (faction, hitbox)
+  │                            │                                 │   → DamageContext[]
+  │                            │   for each ctx:                 │
+  │                            │     if atk.HasResolvedTarget    │
+  │                            │        (ctx.Target.TargetId):   │
+  │                            │       continue   ← dedup gate   │
+  │                            │     if parry-window OR          │
+  │                            │        IHitReceiver.TryParry:   │
+  │                            │       DamageSystem.Parried ───▶ │ result.WasParried
+  │                            │       Publish(ParrySucceeded)   │
+  │                            │     else:                       │
+  │                            │       DamageSystem.Apply  ────▶ │ check iframes
+  │                            │                                 │ mutate Health
+  │                            │     IHitReceiver.OnHit(result)  │
+  │                            │     atk.MarkTargetResolved      │
+  │                            │       (ctx.Target.TargetId)     │
+  │                            │     if result.Connected:        │
+  │                            │       Publish(HitConfirmed)     │
+  │                            │       Publish(DamageDealt)      │
+  │                            │       Publish(DamageTaken,      │
+  │                            │         remaining =             │
+  │                            │           ctx.Target.Health)    │
+  │                            │       if TargetDowned:          │
+  │                            │         Publish(TargetDowned)   │
+  │                            │   if Phase == Done:             │
+  │                            │     Publish(AttackEnded)        │
+  │                            │     remove from active list     │
+  │                            │ Expire stale parry windows      │
+```
+
+> The Active phase may span many ticks; resolution re-runs each tick.
+> The dedup gate (`HasResolvedTarget`) is what prevents duplicate hits,
+> replacing the prior one-shot `HitsResolved` flag.
+> `DamageResult` no longer carries `RemainingHealth`; `CombatRuntime`
+> reads it directly from the target after `DamageSystem.Apply` mutates
+> health (still required because `Core.Events.Domain.DamageTaken` keeps
+> that field — and Event is locked).
+
+### 11.4 Rules followed (per the task contract)
+
+| Rule                  | How                                                                                                                       |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| 2D only               | Positions are `Position2D` (X, Y). Hitboxes are 2D circle / box / forward-line. No 3D types.                              |
+| Deterministic         | No `System.Random`. Crits are flagged on `AttackDefinition`, not rolled. `HitResolver` preserves candidate order.          |
+| No animation          | Combat has no `AnimationClip`, no playback hook, no animator coupling. `AttackPhase` is a pure timing concept.             |
+| No VFX                | No particle / trail / postFX reference. `DamageResult` carries data, never visuals.                                       |
+| No AI                 | No behaviour tree, no perception, no decision-maker. Combat is told who attacks whom and resolves the rules.               |
+| No save               | No reference to `Infrastructure.Save` or `Core.Save`. State is in-memory only.                                            |
+| No UI                 | No reference to `Presentation.UI`. Events surface state; UI subscribes downstream.                                        |
+| No physics engine     | No `UnityEngine.Physics*`, no raycast, no Rigidbody. Hitbox tests are pure math in `Targeting`.                            |
+| Telemetry-ready       | Every action emits an event. `DamageDealt`, `DamageTaken`, `DashUsed`, `ParrySucceeded` carry the telemetry-shaped fields. |
+| No weapon evolution   | No reference to weapon tier, evolution, upgrade. `AttackDefinition` is the only damage source and is immutable.            |
+| No boss               | No reference to boss type. `IDamageable` is faction-agnostic; `TargetDowned` does not imply "enemy".                       |
+
+### 11.5 Tests
+
+`ChaosWorld.Gameplay.Combat.Tests` (NUnit, `UNITY_INCLUDE_TESTS`):
+
+- `CooldownTests` — `Cooldown.Ready` is always ready; `TriggerAt`
+  expires at `now + duration` (boundary tested); `Remaining` never
+  negative; zero duration is immediately ready; negative throws;
+  equality by expiry. Plus `CombatClockTests`: zero start, `AdvanceTicks`
+  accumulates, negative throws, `Reset`.
+- `AttackRuntimeTests` — `AttackDefinition` total = w+a+r; invalid
+  active throws. `AttackRuntime` phase transitions across boundaries
+  (Windup→Active→Recovery→Done); zero windup starts Active; `AdvanceTicks`
+  is a no-op past Done; negative throws; `ResolvedTargets` starts empty;
+  `MarkTargetResolved` adds (returns `true` first time, `false` for
+  duplicate); `MarkTargetResolved(null)` throws; `Cancel` jumps to Done.
+  `AttackSequence` walks steps, `Advance` returns false past the last,
+  `Reset` rewinds, empty steps throw, negative chain window throws.
+- `DamageSystemTests` — `Apply` reduces health by base damage; crit
+  doubles; iframed target absorbs (no damage, `WasIframed = true`);
+  damage > health clamps and sets `TargetDowned`; dead target is no-op;
+  negative base damage is clamped to zero; `Parried` returns zero damage
+  with `WasParried = true` and never mutates the target.
+- `HitResolverTests` — `Targeting` rejects same-faction, neutral, and
+  dead targets and accepts cross-faction live ones. Hitbox shapes:
+  radius (in / on rim / out), box (inside / corner / outside),
+  forward-line (in-front yes, behind no, lateral no). `HitResolver`
+  preserves candidate iteration order, filters by faction and range,
+  and stamps `AttackId` + `TimestampTicks` on every emitted
+  `DamageContext`.
+- `CombatRuntimeTests` — `BeginAttack` publishes `AttackStarted`
+  immediately; hits resolve when Active is reached (`HitConfirmed` +
+  `DamageDealt` + `DamageTaken`); a multi-tick Active phase does **not**
+  double-hit the same target (per-target dedup via `ResolvedTargets`);
+  a target registered mid-swing is still picked up on the next Active
+  tick (proves resolution runs every tick, not as a one-shot);
+  `AttackEnded` fires on Done; cooldown gates a second `BeginAttack`;
+  iframes absorb cleanly with no `DamageDealt`; `BeginDash` grants
+  iframes and publishes `DashUsed` + `IframesGranted`
+  (with `SourceTag = "dash"`); dash cooldown is gated; `BeginParry`
+  converts the next incoming hit into `ParrySucceeded` and consumes the
+  window; parry windows expire on tick boundary; lethal damage publishes
+  `TargetDowned`; two identical scenarios produce equal per-type event
+  counts (determinism smoke); `CancelAttack` removes the attack and
+  publishes `AttackEnded(Cancelled = true)`.
+
+Test asmdef references = `{ ChaosWorld.Gameplay.Combat, ChaosWorld.Core,
+ChaosWorld.Data, UnityEngine.TestRunner, UnityEditor.TestRunner }` —
+validator-enforced. The test asmdef ships a minimal in-memory
+`RecordingBus` (in `TestSupport.cs`) because `Infrastructure.Event` is a
+Bootstrap-only leaf and is therefore unavailable to tests by policy.
+
+---
+
+## 12. What this foundation still does *not* decide
 
 Deliberately left open until requested:
 
